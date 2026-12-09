@@ -70,6 +70,9 @@ class ConvertResult:
     epub: Path | None
     reports: list[Path]
     quarantine: Path | None
+    # Why a failure failed (e.g. the quarantine reason), so the service can
+    # record the real reason in the queue instead of guessing from artefact names.
+    error: str | None = None
 
 
 def escalation(profile: DocProfile, attempt: int) -> ExtractPlan:
@@ -233,7 +236,9 @@ def _reject(src: Path, cfg: Config, data: ReportData) -> ConvertResult:
     log.warning("quarantined %s: %s", src, data.error)
     # The report is the quarantined file's sidecar, not a library entry (spec §8).
     reports = list(write_report(cfg.quarantine, target.stem, data))
-    return ConvertResult(ok=False, epub=None, reports=reports, quarantine=target)
+    return ConvertResult(
+        ok=False, epub=None, reports=reports, quarantine=target, error=data.error
+    )
 
 
 def convert_file(src: Path, cfg: Config) -> ConvertResult:

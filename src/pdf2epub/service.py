@@ -5,6 +5,15 @@ half-written: :meth:`Service.sweep_settled` only enqueues a PDF once its
 ``(size, mtime)`` has been unchanged for ``cfg.settle_seconds``. The watchdog
 observer is a nicety — it only wakes the poll loop early — so a machine without
 ``watchdog`` installed still works by polling alone.
+
+Retries compound across two layers, and the product is what an operator sees:
+:class:`pdf2epub.queue.Queue` re-queues a failed job up to its own
+``max_attempts``, and each attempt calls :func:`convert_file`, which internally
+escalates routes up to ``cfg.max_attempts`` before quarantining. A file can
+therefore be converted up to ``queue.max_attempts * cfg.max_attempts`` times
+before its job lands in ``FAILED`` — pick both knobs with that product in mind.
+A settled file is enqueued at most once per ``(size, mtime)`` stamp, so a
+FAILED job is only retried when the file genuinely changes or is re-dropped.
 """
 
 from __future__ import annotations
@@ -49,9 +58,10 @@ class Service:
         self.cfg = cfg
         self.queue = queue
         self._convert = convert
-        # path -> (size, mtime, sweep clock reading when that stamp was first seen).
-        # The stamp detects *change*; the reading is measured on the sweep clock, so
-        # tests advance time with ``sweep_settled(now=...)`` instead of sleeping.
+        # path -> (size, mtime, sweep clock reading when that stamp was first
+        # seen, whether that stamp was already enqueued). The stamp detects
+        # *change*; the reading is measured on the sweep clock, so tests advance
+        # time with ``sweep_settled(now=...)`` instead of sleeping.
         self._seen: dict[Path, tuple] = {}
         # Set by the observer so an arriving file is picked up before the next poll.
         self._wake_event = threading.Event()
@@ -80,6 +90,13 @@ class Service:
         Every pass re-stamps each candidate. A file whose ``(size, mtime)`` differs
         from the previous pass restarts its settle window, so a slow copy is never
         picked up mid-write; a file that vanished is dropped from the dict.
+
+        Each ``(size, mtime)`` stamp is enqueued at most once. Without that
+        guard, :meth:`Queue.enqueue` would reset a ``FAILED`` row to pending on
+        every sweep, so one permanently corrupt PDF would hot-loop the worker
+        forever and ``max_attempts`` would never apply. Genuine re-drops still
+        work: a replaced file changes the stamp, and a delete-then-redrop
+        leaves ``_seen`` and returns as a first sighting.
         """
         current = time.time() if now is None else now
         seen: dict[Path, tuple] = {}
@@ -92,12 +109,16 @@ class Service:
             stamp = (stat.st_size, stat.st_mtime)
             previous = self._seen.get(path)
             if previous is None or previous[:2] != stamp:
-                seen[path] = (*stamp, current)  # first sighting, or still writing
+                # First sighting, or still writing; no verdict for this stamp yet.
+                seen[path] = (*stamp, current, False)
                 continue
             if current - previous[2] < self.cfg.settle_seconds:
                 seen[path] = previous  # unchanged, but not settled yet
                 continue
-            seen[path] = previous
+            if previous[3]:
+                seen[path] = previous  # this exact stamp was already enqueued
+                continue
+            seen[path] = (*stamp, previous[2], True)  # keep the settle-window start
             if self.queue.enqueue(path) is not None:
                 enqueued += 1
                 log.info("settled: enqueued %s", path.name)
@@ -152,8 +173,11 @@ class Service:
         observer = self._start_observer()
         try:
             while True:
-                self.sweep_settled()
-                self.drain()
+                try:
+                    self.sweep_settled()
+                    self.drain()
+                except Exception:  # a queue or sqlite hiccup must not kill the loop
+                    log.exception("watch loop error; continuing after next poll")
                 self._wake_event.wait(poll_seconds)
                 self._wake_event.clear()
         finally:
@@ -197,10 +221,13 @@ class Service:
 def _error_summary(result: ConvertResult) -> str:
     """One-line failure reason for the queue, from what a result points at.
 
-    ``ConvertResult`` carries artefacts, not messages: a rejected file leaves a
-    quarantine copy and a report sidecar, and those names are what an operator
-    reads back out of the ``jobs`` table.
+    A failing :func:`convert_file` carries the real reason in ``result.error``
+    (e.g. the quarantine reason); older or foreign results may not, so the
+    artefact names — the quarantine copy and report sidecars an operator can
+    find on disk — are the fallback.
     """
+    if result.error:
+        return result.error
     if result.quarantine is not None:
         return f"quarantined as {result.quarantine.name}"
     if result.reports:
