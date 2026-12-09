@@ -2,11 +2,15 @@
 
 Unit tests monkeypatch ``subprocess.run`` and assert the exact VERIFIED
 command shape for ocrmypdf 17.4.2 on this host (no --skip-text, int
---oversample, repeated -l flags, no --clean, --optimize 1, -j 1).
+--oversample, repeated -l flags, no --clean, --optimize 1, -j 1), plus
+the fail-loud contract: every prepass failure mode raises
+:class:`PrepassError` instead of returning an un-OCRed pdf.
 """
 
 from __future__ import annotations
 
+import hashlib
+import shutil
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -15,6 +19,7 @@ import fitz
 import pytest
 from pypdf import PdfReader
 
+from pdf2epub.config import Config
 from pdf2epub.ocr_prepass import PrepassError, prepass
 
 
@@ -99,34 +104,160 @@ def test_nonzero_raises(cfg, tmp_path, monkeypatch):
         prepass(Path("/x/a.pdf"), cfg, tmp_path)
 
 
-@pytest.fixture
-def raster_only_pdf(tmp_path):
-    """PDF whose only page is a 200-dpi raster of rendered text (no text layer)."""
-    doc = fitz.open()
-    page = doc.new_page(width=612, height=792)
-    page.insert_text((72, 100), "Scan target text for prepass test", fontsize=14)
-    pix = page.get_pixmap(dpi=200)
-    raster = doc.new_page(width=pix.width * 72 / 200, height=pix.height * 72 / 200)
-    raster.insert_image(raster.rect, pixmap=pix)
-    raster_text = raster.get_text("text")
-    assert isinstance(raster_text, str) and raster_text.strip() == ""  # no text layer
+def test_nonzero_message_has_stderr_tail(cfg, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(["ocrmypdf"], 2, stderr="bad input file"),
+    )
+    with pytest.raises(PrepassError, match="bad input file"):
+        prepass(Path("/x/a.pdf"), cfg, tmp_path)
 
-    # Keep only the raster page as prepass input.
-    out_doc = fitz.open()
-    out_doc.insert_pdf(doc, from_page=1, to_page=1)
+
+def test_missing_binary_raises_prepass_error(cfg, tmp_path, monkeypatch):
+    """No ``ocrmypdf`` on PATH must fail loudly, never return ``src``."""
+    def fake_run(cmd, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory: 'ocrmypdf'")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(PrepassError, match="ocrmypdf"):
+        prepass(Path("/x/a.pdf"), cfg, tmp_path)
+
+
+def test_timeout_raises_prepass_error(cfg, tmp_path, monkeypatch):
+    def fake_run(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, timeout=float(cfg.job_timeout_seconds))
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(PrepassError, match="timed out"):
+        prepass(Path("/x/a.pdf"), cfg, tmp_path)
+
+
+def test_missing_output_raises_prepass_error(cfg, tmp_path, monkeypatch):
+    """Exit 0 that wrote nothing is a failure, not a silent pass-through."""
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0)
+    )
+    with pytest.raises(PrepassError, match="output"):
+        prepass(Path("/x/a.pdf"), cfg, tmp_path / "work")
+
+
+def test_empty_output_raises_prepass_error(cfg, tmp_path, monkeypatch):
+    """A zero-byte ``ocr.pdf`` (disk full / killed child) must raise too."""
+
+    def fake_run(cmd, **kwargs):
+        Path(cmd[-1]).write_bytes(b"")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(PrepassError, match="output"):
+        prepass(Path("/x/a.pdf"), cfg, tmp_path / "work")
+
+
+def test_cfg_ocr_languages_drive_l_flags(tmp_path):
+    """A real ``Config(ocr_languages=("eng",))`` must not emit ``-l chi_sim``.
+
+    Guards against the language list ever being hardcoded again: the argv is
+    built from the passed config, whose default is ``("eng", "chi_sim")``.
+    """
+    seen: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = [str(part) for part in cmd]
+        Path(cmd[-1]).write_bytes(b"%PDF-1.7 fake")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    real_cfg = Config(
+        inbox=tmp_path,
+        library=tmp_path,
+        quarantine=tmp_path,
+        work=tmp_path,
+        db=tmp_path / "jobs.sqlite3",
+        ocr_languages=("eng",),
+    )
+
+    saved_run = subprocess.run
+    subprocess.run = fake_run
+    try:
+        prepass(Path("/x/a.pdf"), real_cfg, tmp_path)
+    finally:
+        subprocess.run = saved_run
+
+    c = seen["cmd"]
+    assert "-l" in c and c[c.index("-l") + 1] == "eng"
+    assert c.count("-l") == 1
+    assert "chi_sim" not in c
+
+
+SCAN_MARKER = "Scan target text for prepass test"
+
+
+def _raster_page(doc: fitz.Document, text: str) -> None:
+    """Append a page that is only a 200-dpi raster of ``text`` (no text layer)."""
+    src = doc.new_page(width=612, height=792)
+    src.insert_text((72, 100), text, fontsize=14)
+    pix = src.get_pixmap(dpi=200)
+    src.set_rotation(0)
+    doc.delete_page(-1)
+    page = doc.new_page(width=pix.width * 72 / 200, height=pix.height * 72 / 200)
+    page.insert_image(page.rect, pixmap=pix)
+
+
+@pytest.fixture
+def raster_scan_pdf(tmp_path):
+    """Two-page PDF: page 1 blank raster, page 2 raster of :data:`SCAN_MARKER`.
+
+    Both pages are verified to carry no extractable text, so any text layer
+    in the prepass output can only come from OCR.
+    """
+    doc = fitz.open()
+    _raster_page(doc, "")
+    _raster_page(doc, SCAN_MARKER)
+    for i in range(doc.page_count):
+        page_text = doc[i].get_text("text")
+        assert isinstance(page_text, str) and page_text.strip() == ""  # no text layer
     path = tmp_path / "scan.pdf"
-    out_doc.save(str(path))
-    out_doc.close()
+    doc.save(str(path))
     doc.close()
     return path
 
 
 @pytest.mark.integration
-def test_prepass_produces_text_layer(raster_only_pdf, cfg, tmp_path):
-    # langs=("eng",): this host's tesseract has only eng traineddata
-    # (verified: tesseract --list-langs; no chi_sim.traineddata on disk).
-    out = prepass(raster_only_pdf, replace(cfg, device="cpu"), tmp_path / "work", langs=("eng",))
+def test_prepass_produces_text_layer(raster_scan_pdf, cfg, tmp_path):
+    # langs=("eng",) is a hard requirement, not decoration: this host's
+    # tesseract ships eng only (``tesseract --list-langs`` -> eng, osd), so
+    # the config default ("eng", "chi_sim") makes ocrmypdf exit 3. See
+    # test_missing_chi_sim_traineddata_is_a_real_constraint below.
+    src = raster_scan_pdf
+    src_hash = hashlib.sha256(src.read_bytes()).hexdigest()
+    out = prepass(src, replace(cfg, device="cpu"), tmp_path / "work", langs=("eng",))
 
     assert out.exists()
-    text = "".join(p.extract_text() or "" for p in PdfReader(str(out)).pages)
-    assert "Scan target text" in text
+    assert out != src
+    assert out.parent == tmp_path / "work"
+    assert hashlib.sha256(src.read_bytes()).hexdigest() == src_hash  # input untouched
+
+    out_pages = [p.extract_text() or "" for p in PdfReader(str(out)).pages]
+    src_text = "".join(p.extract_text() or "" for p in PdfReader(str(src)).pages)
+    assert src_text.strip() == ""  # input had no text layer at all
+    assert SCAN_MARKER in out_pages[1]  # the marker lives on page 2
+
+
+@pytest.mark.integration
+def test_missing_chi_sim_traineddata_is_a_real_constraint(raster_scan_pdf, cfg, tmp_path):
+    """Proves the ``langs=("eng",)`` override above is not a vacuous guard.
+
+    Skipping is only honest while ``chi_sim.traineddata`` really is absent;
+    if a host installs it, this test skips instead of lying.
+    """
+    tesseract = shutil.which("tesseract")
+    if not tesseract:
+        pytest.skip("tesseract is absent; guard is not exercised")
+    listed = subprocess.run(
+        [tesseract, "--list-langs"], check=False, capture_output=True, text=True
+    ).stdout
+    if "chi_sim" in listed:
+        pytest.skip("host tesseract has chi_sim; guard is not exercised")
+
+    with pytest.raises(PrepassError):
+        prepass(raster_scan_pdf, replace(cfg, device="cpu"), tmp_path / "work")
