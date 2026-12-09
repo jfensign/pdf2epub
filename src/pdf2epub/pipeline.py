@@ -133,7 +133,12 @@ def _chars_per_page(meta: dict, ocr_pages: int | None) -> float:
 
 
 def _postprocess(
-    inter: Intermediate, src_pdf: Path, profile: DocProfile, cfg: Config, out_dir: Path
+    inter: Intermediate,
+    src_pdf: Path,
+    profile: DocProfile,
+    cfg: Config,
+    out_dir: Path,
+    meta_src_pdf: Path | None = None,
 ) -> Path:
     """Postprocess an extraction into an EPUB (spec §7.3): embed → optimise → repair → split → package."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -156,7 +161,10 @@ def _postprocess(
         stats.images,
     )
     epub = out_dir / "book.epub"
-    build_epub(chapters, images_out, book_meta(src_pdf, profile), cfg.css, epub)
+    # Metadata comes from the *original* file: a prepass output is always named
+    # ocr.pdf, so a scan with no embedded /Title would be titled "ocr".
+    meta_src = meta_src_pdf if meta_src_pdf is not None else src_pdf
+    build_epub(chapters, images_out, book_meta(meta_src, profile), cfg.css, epub)
     return epub
 
 
@@ -206,7 +214,9 @@ def _attempt(
             f"ocr_low_yield: {chars:.1f} chars/page < {LOW_YIELD_CHARS_PER_PAGE}"
         )
 
-    epub = _postprocess(inter, source, used_profile, cfg, workdir / f"build{number}")
+    epub = _postprocess(
+        inter, source, used_profile, cfg, workdir / f"build{number}", meta_src_pdf=src
+    )
     return _Outcome(epub, _gate(epub, cfg), chars, used_profile)
 
 

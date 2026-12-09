@@ -186,3 +186,46 @@ def test_scan_prepass_reprofile_routes_the_worker(tmp_cfg, make_text_pdf, monkey
     stub_happy_path(monkeypatch)
     res = convert_file(src, tmp_cfg)
     assert routes == [Route.TEXT] and res.ok
+
+
+def test_scan_meta_uses_original_source(tmp_cfg, make_text_pdf, monkeypatch):
+    """Book metadata reads the inbox PDF, never the prepass ``ocr.pdf`` (spec §7.4)."""
+    src = tmp_cfg.inbox / "my-book.pdf"
+    make_text_pdf(src, pages=2)
+    scan = DocProfile(
+        pages=2,
+        density_median=1.0,
+        raster_cov=0.9,
+        column_score=0.0,
+        lang=Lang.EN,
+        route=Route.SCAN,
+        metrics={},
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "profile_pdf",
+        lambda path, cfg: scan if Path(path) == src else replace(scan, route=Route.TEXT),
+    )
+
+    def fake_prepass(path, cfg, workdir, oversample=None):
+        workdir.mkdir(parents=True, exist_ok=True)
+        ocr = workdir / "ocr.pdf"
+        ocr.write_bytes(src.read_bytes())
+        return PrepassResult(pdf=ocr, pages=2)
+
+    monkeypatch.setattr(pipeline, "prepass", fake_prepass)
+    monkeypatch.setattr(pipeline, "run_worker", lambda *a, **k: stub_intermediate(a[-1]))
+    stub_happy_path(monkeypatch)
+
+    seen = []
+    real_book_meta = pipeline.book_meta
+
+    def spy_book_meta(pdf, profile):
+        seen.append(Path(pdf))
+        return real_book_meta(pdf, profile)
+
+    monkeypatch.setattr(pipeline, "book_meta", spy_book_meta)
+    res = convert_file(src, tmp_cfg)
+    assert res.ok
+    assert seen and all(p == src for p in seen), f"metadata used {seen}, not {src}"
+    assert all(p.name != "ocr.pdf" for p in seen)
