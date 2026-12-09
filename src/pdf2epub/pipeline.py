@@ -216,6 +216,9 @@ def _gate(epub: Path, cfg: Config) -> GateReport:
     recorded as ``status="unavailable"`` with the reason, so a book that shipped
     unvalidated is distinguishable from one that passed in every report.
     """
+    if not cfg.gate_enabled:
+        log.info("EPUBCheck gate disabled via PDF2EPUB_GATE_ENABLED")
+        return GateReport(status="skipped", reason="disabled via PDF2EPUB_GATE_ENABLED")
     try:
         result = epubcheck(epub, cfg.epubcheck_jar)
     except GateUnavailable as exc:

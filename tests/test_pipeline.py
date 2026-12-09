@@ -273,6 +273,26 @@ def test_gate_unavailable_publishes_but_says_so(tmp_cfg, make_text_pdf, monkeypa
     assert f"Gate: unavailable ({reason})" in _report_md(res)
 
 
+def test_gate_disabled_by_flag_skips_with_reason(tmp_cfg, make_text_pdf, monkeypatch):
+    """``PDF2EPUB_GATE_ENABLED=false`` reads as ``skipped``, never as a pass.
+
+    Switching the gate off is a choice, so it must look different from both a
+    pass and an accident (``unavailable``) in the report.
+    """
+    src = tmp_cfg.inbox / "off.pdf"
+    make_text_pdf(src, pages=2)
+    monkeypatch.setattr(pipeline, "run_worker", lambda *a, **k: stub_intermediate(a[-1]))
+
+    def never(epub, jar):  # pragma: no cover - the flag must prevent this call
+        raise AssertionError("epubcheck must not run when the gate is disabled")
+
+    monkeypatch.setattr(pipeline, "epubcheck", never)
+    res = convert_file(src, replace(tmp_cfg, gate_enabled=False))
+    assert res.ok and res.epub is not None  # publishing policy is unchanged
+    assert _report_json(res)["gate"]["status"] == "skipped"
+    assert "Gate: skipped (disabled via PDF2EPUB_GATE_ENABLED)" in _report_md(res)
+
+
 def test_gate_pass_and_failure_are_told_apart_in_the_json(tmp_cfg, make_text_pdf, monkeypatch):
     """``status`` is the machine-readable verdict a consumer should read."""
     src = tmp_cfg.inbox / "gate.pdf"

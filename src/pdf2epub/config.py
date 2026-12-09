@@ -38,6 +38,7 @@ class Config:
     chapter_split_kb: int = 120
     device: str = "auto"
     epubcheck_jar: Path = _ROOT / "tools" / "epubcheck.jar"
+    gate_enabled: bool = True
     css: Path = _ROOT / "reader.css"
     force_route: Route | None = None
 
@@ -77,6 +78,8 @@ class Config:
             chapter_split_kb=int(env.get("PDF2EPUB_CHAPTER_SPLIT_KB", 120)),
             device=env.get("PDF2EPUB_DEVICE", "auto"),
             epubcheck_jar=Path(env.get("EPUBCHECK_JAR", _ROOT / "tools" / "epubcheck.jar")),
+            gate_enabled=env.get("PDF2EPUB_GATE_ENABLED", "true").strip().lower()
+            not in ("0", "false", "no"),
             css=Path(env.get("PDF2EPUB_CSS", _ROOT / "reader.css")),
             force_route=force_route,
         )

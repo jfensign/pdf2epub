@@ -80,6 +80,16 @@ def test_gate_defaults_to_skipped(tmp_path):
     assert json.loads(js.read_text())["gate"]["status"] == "skipped"
 
 
+def test_gate_skipped_by_switch_shows_its_reason(tmp_path):
+    """A deliberately disabled gate names the switch, not a blank ``skipped``."""
+    data = ReportData(profile=None, attempts=[],
+        gate=GateReport("skipped", reason="disabled via PDF2EPUB_GATE_ENABLED"),
+        published=tmp_path / "b.epub", quarantine=None, error=None, total_s=1.0)
+    md, js = write_report(tmp_path, "book", data)
+    assert "Gate: skipped (disabled via PDF2EPUB_GATE_ENABLED)" in md.read_text()
+    assert json.loads(js.read_text())["gate"]["status"] == "skipped"
+
+
 def test_attempt_warnings_are_rendered_and_serialised(tmp_path, profile_stub):
     """I4: the worker's complaints reach the report, not only the log."""
     data = ReportData(profile=profile_stub,

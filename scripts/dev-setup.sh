@@ -41,7 +41,11 @@ echo "    sudo apt-get install -y tesseract-ocr tesseract-ocr-chi-sim pandoc ope
 
 echo "==> [5/6] EPUBCheck ${EPUBCHECK_VERSION} -> tools/epubcheck.jar + tools/lib/*.jar"
 mkdir -p tools
-if [ ! -f tools/epubcheck.jar ]; then
+# Re-run must self-heal a pre-wave jar-only install: the jar alone is present
+# but its MANIFEST Class-Path siblings under tools/lib/ are not, so the gate
+# dies on "Could not find ... jar required for class path". Treat "jar but no
+# lib jar" as not-installed and re-extract.
+if [ ! -f tools/epubcheck.jar ] || ! compgen -G 'tools/lib/*.jar' > /dev/null; then
     # The jar's MANIFEST Class-Path lists its sibling lib/*.jar, so unpacking the
     # jar alone yields a gate that dies on "Could not find ... jar required for
     # class path". Unpack the jar AND lib/, keeping lib/ next to the jar.

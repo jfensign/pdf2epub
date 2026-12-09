@@ -31,13 +31,20 @@ holds a copy, so nothing is lost either way. Models are cached in the
 `pdf2epub-models` volume.
 
 EPUBCheck ships inside the image: `docker compose build` downloads it, installs
-it in the `pdf2epub` user's home, and fails the build if `java -jar
+it under `/opt/epubcheck` (owned by the `pdf2epub` user), and fails the build if `java -jar
 /opt/epubcheck/epubcheck.jar --version` does not answer. So on a normal image
 the gate always runs. Only your own edits to the image, or
 `PDF2EPUB_GATE_ENABLED=false`, can stop it, and the report then says so instead
 of looking clean: `Gate: unavailable (<reason>)` when the jar cannot run, `Gate:
-skipped` when you switched the gate off. Publishing continues in both cases —
-the book arrives unvalidated, with the reason in its report.
+skipped (disabled via PDF2EPUB_GATE_ENABLED)` when you switched the gate off.
+Publishing continues in both cases — the book arrives unvalidated, with the
+reason in its report.
+
+If you built this image **before** it started running as a non-root user, the
+existing `pdf2epub-models` volume is root-owned and docling cannot write its
+download locks. One-time fix: `docker compose stop pdf2epub && docker volume
+rm pdf2epub-models`, then `docker compose up -d pdf2epub` (models re-download
+once). Volumes created by the current image need nothing.
 
 Two housekeeping notes:
 
@@ -45,7 +52,8 @@ Two housekeeping notes:
   OCR output, the assembly tree). It is never pruned automatically — delete
   anything in it freely once the report for that book exists.
 - The service runs in the foreground, so one-shot commands work alongside it:
-  `docker compose exec pdf2epub pdf2epub convert some.pdf`.
+  `docker compose exec pdf2epub pdf2epub convert /inbox/some.pdf` (paths are
+  inside the container: `inbox/` is mounted at `/inbox`).
 
 ## How conversion works
 

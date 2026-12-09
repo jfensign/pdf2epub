@@ -51,7 +51,9 @@ class GateReport:
     * ``"unavailable"`` — the gate could not run (``reason`` says why), so the
       book was published unvalidated. Publishing anyway is policy (never block),
       but a reader of the report must be able to tell that from a pass.
-    * ``"skipped"`` — no attempt ever reached the gate (e.g. an unreadable file).
+    * ``"skipped"`` — the gate deliberately did not run
+      (``PDF2EPUB_GATE_ENABLED=false``, see ``reason``) or no attempt ever
+      reached it (e.g. an unreadable file).
     """
 
     status: str = GATE_SKIPPED
@@ -117,6 +119,8 @@ def _attempt_lines(data: ReportData) -> list[str]:
 def _gate_lines(data: ReportData) -> list[str]:
     gate = data.gate
     if gate is None or gate.status == GATE_SKIPPED:
+        if gate is not None and gate.reason:
+            return [f"Gate: skipped ({gate.reason})"]
         return ["Gate: skipped"]
     if gate.status == GATE_UNAVAILABLE:
         return [f"Gate: unavailable ({gate.reason or 'reason unknown'})"]
