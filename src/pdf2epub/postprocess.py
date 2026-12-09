@@ -4,15 +4,29 @@ BeautifulSoup-based pipeline. Task 4 implements the first stage — line-wrap
 join, intra-word hyphenation, and CJK whitespace — and Task 5 the second,
 running furniture removal. Later tasks append stages (heading mapping, chapter
 splitting, images) inside :func:`repair_document`.
+
+:func:`split_chapters` is the packaging half of the stage: it turns the
+repaired fragment into the standalone chapter files that become the EPUB spine.
+It is called by the pipeline (Task 13), not from :func:`repair_document`.
 """
 
 from __future__ import annotations
 
+import copy
 import re
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
-from bs4 import BeautifulSoup, Doctype, FeatureNotFound, NavigableString, Tag
+from bs4 import (
+    BeautifulSoup,
+    Doctype,
+    FeatureNotFound,
+    NavigableString,
+    PageElement,
+    Tag,
+)
 from bs4.element import Comment, ProcessingInstruction
 
 from pdf2epub.config import Config
@@ -61,6 +75,44 @@ _MARKUP = (Comment, Doctype, ProcessingInstruction)
 
 _CJK_SPACE_RUN = re.compile(r"\s+")
 
+# --- headings, language metadata, chapter split (spec §7.4) ----------------
+
+# Language code for ``<html lang>``/``xml:lang``: the classifier's ZH and MIXED
+# both need Chinese typesetting behaviour in the reader, everything else is
+# treated as English.
+_LANG_CODES: dict[Lang, str] = {Lang.ZH: "zh", Lang.MIXED: "zh"}
+
+# :func:`repair_document` returns body contents with no ``<html>`` element, so
+# the language cannot travel on the document tag. It travels as this marker
+# element instead — a ``<meta>`` carrying the language in its ``lang``
+# attribute — which :func:`split_chapters` consumes and removes before writing
+# the standalone chapter files. A comment was the obvious choice and does not
+# work: BeautifulSoup renders a comment child without its ``<!-- -->`` delimiters
+# when the fragment is serialized node by node, so it would turn into visible
+# text in the book.
+_LANG_META = "pdf2epub:html"
+
+# Standalone XHTML shell for one chapter. The ``charset`` meta is required by
+# EPUBCheck, and ``title`` is a mandatory EPUB spine item.
+_STANDALONE_TEMPLATE = (
+    "<!DOCTYPE html>\n"
+    '<html lang="{lang}" xml:lang="{lang}">\n'
+    "<head>\n"
+    '<meta charset="utf-8"/>\n'
+    "<title>pdf2epub</title>\n"
+    "</head>\n"
+    "<body>\n"
+    "{body}\n"
+    "</body>\n"
+    "</html>\n"
+)
+
+# Split points in order of preference: chapters break before ``<h2>``, and a
+# section still over the limit is broken again before its ``<h3>`` headings.
+_SPLIT_LEVELS = ("h2", "h3")
+
+_Node = PageElement  # bs4's base class for Tag, NavigableString, and friends
+
 
 @dataclass
 class PostStats:
@@ -98,14 +150,216 @@ def repair_document(html: str, lang: Lang, cfg: Config) -> tuple[str, PostStats]
     # Furniture removal runs first on purpose: the join stage merges a short
     # repeated header into the body paragraph that follows it, which destroys
     # the page-candidate signal this stage depends on.
+    # Pinned order: furniture first (the join stage would merge a repeated
+    # header into the paragraph below it and destroy the page-candidate
+    # signal), then wrapping, then headings. Hyphen repair and CJK whitespace
+    # run inside _join_wrapped_lines, in that relative order.
     _strip_repeated_furniture(soup, stats)
     _join_wrapped_lines(soup, lang, stats)
-    # Extension points for later stages, run in order:
-    #   stats.headings_mapped = _map_headings(soup, lang, stats)   # Task 6
-    #   stats.chapters_split = _split_chapters(soup, cfg, stats)   # Task 6
+    _normalize_headings(soup, lang, stats)
+    # Extension points for later stages:
+    #   stats.images = _externalize_data_uris(soup, ...)           # Task 7
     body = soup.body
     fragment = "".join(str(child) for child in body.contents) if body else str(soup)
     return fragment, stats
+
+
+def split_chapters(html: str, out_dir: Path, cfg: Config) -> list[Path]:
+    """Write ``html`` as standalone chapter files and return their paths.
+
+    A document up to ``cfg.chapter_split_kb`` KiB — measured on the serialized
+    body, UTF-8 — is written whole as ``chapter-00.html``. A larger document
+    breaks before every ``<h2>``, and any section still over the limit breaks
+    again before its ``<h3>`` headings; a section with no ``<h3>`` inside it is
+    written whole, since nothing finer exists. Headings nested inside Docling's
+    per-page ``<div>``s cut too: the page element is duplicated around the cut so
+    nesting survives. Content before the first heading is front matter and stays
+    in ``chapter-00.html``; when there is none, the first ``<h2>`` section takes
+    that slot rather than shipping an empty chapter.
+
+    ``html`` is the fragment from :func:`repair_document` (or any fragment or
+    full document): each file is a complete XHTML document so EPUBCheck accepts
+    it as a spine item, and the language recorded by :func:`repair_document` is
+    preserved, defaulting to English.
+    """
+    soup = _parse(html)
+    lang = _consume_lang_meta(soup) or _html_lang(soup)
+    body = soup.body
+    nodes = list(body.contents) if body is not None else list(soup.contents)
+    fragment = _serialize(nodes)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    limit = max(cfg.chapter_split_kb, 1) * 1024
+    if len(fragment.encode("utf-8")) <= limit:
+        return [_write_chapter(out_dir, 0, fragment, lang)]
+    sections = _split_sections(nodes, _SPLIT_LEVELS, limit)
+    return [
+        _write_chapter(out_dir, index, _serialize(section), lang)
+        for index, section in enumerate(sections)
+    ]
+
+
+def _normalize_headings(soup: BeautifulSoup, lang: Lang, stats: PostStats) -> None:
+    """Stage 3: a single ``<h1>`` per document, plus language metadata.
+
+    The first ``<h1>`` in document order is the book title; every later ``<h1>``
+    is demoted to ``<h2>`` so the EPUB outline has one root, counted in
+    ``stats.headings_mapped``. Headings from ``<h2>`` down are never retagged.
+    ``lang`` is written onto ``<html lang=... xml:lang=...>`` and, because the
+    returned fragment carries no ``<html>`` element, mirrored as the
+    ``pdf2epub:html`` marker element at the top of the body for the packaging
+    stage.
+    """
+    code = _LANG_CODES.get(lang, "en")  # lang arrives as Lang or its raw value
+    if soup.html is not None:
+        soup.html["lang"] = code
+        soup.html["xml:lang"] = code
+    _set_lang_meta(soup, code)
+    kept: Tag | None = None
+    for heading in soup.find_all("h1"):
+        if kept is None:
+            kept = heading
+            continue
+        heading.name = "h2"
+        stats.headings_mapped += 1
+
+
+def _set_lang_meta(soup: BeautifulSoup, code: str) -> None:
+    """(Re)write the ``pdf2epub:html`` language marker as the first body node."""
+    _consume_lang_meta(soup)
+    target: Tag = soup.body if soup.body is not None else soup
+    meta = soup.new_tag("meta")
+    meta["name"] = _LANG_META
+    meta["lang"] = code
+    target.insert(0, meta)
+
+
+def _consume_lang_meta(soup: BeautifulSoup) -> str | None:
+    """Return the language of any ``pdf2epub:html`` marker and drop the markers."""
+    code: str | None = None
+    for meta in soup.find_all("meta"):
+        if meta.get("name") != _LANG_META:
+            continue
+        raw = meta.get("lang")
+        if code is None and isinstance(raw, str) and raw:
+            code = raw
+        meta.decompose()
+    return code
+
+
+def _html_lang(soup: BeautifulSoup) -> str:
+    """Language already on ``<html>``, defaulting to English."""
+    raw = soup.html.get("lang") if soup.html is not None else None
+    value = raw[0] if isinstance(raw, list) and raw else raw
+    return value if isinstance(value, str) and value else "en"
+
+
+def _split_sections(
+    nodes: Sequence[_Node], levels: tuple[str, ...], limit: int
+) -> list[list[_Node]]:
+    """Group ``nodes`` into chapters that break before ``levels[0]`` headings.
+
+    Groups with no content — front matter that is nothing but the whitespace
+    between tags — are dropped, so a document starting with ``<h2>`` numbers
+    its first section ``chapter-00``. A group over ``limit`` is split again on
+    the next level, and kept whole when that level finds no split point.
+    """
+    groups = [group for group in _split_before(nodes, levels[0]) if _has_content(group)]
+    if not levels[1:]:
+        return groups
+    parts: list[list[_Node]] = []
+    for group in groups:
+        if len(_serialize(group).encode("utf-8")) <= limit:
+            parts.append(group)
+            continue
+        finer = _split_sections(group, levels[1:], limit)
+        parts.extend(finer if len(finer) > 1 else [group])
+    return parts
+
+
+def _split_before(nodes: Sequence[_Node], tag: str) -> list[list[_Node]]:
+    """Start a new group at every ``tag``, keeping reading order.
+
+    Docling nests each section inside its page ``<div>``, so a heading that is
+    not a top-level sibling still has to cut: a container holding ``tag``
+    headings is split in place by :func:`_split_container`.
+    """
+    groups: list[list[_Node]] = [[]]
+    for node in nodes:
+        if isinstance(node, Tag):
+            if node.name == tag:
+                groups.append([node])
+                continue
+            if node.find(tag) is not None:
+                # Read the nesting before _split_container moves children.
+                begins = _begins_with_section(node, tag)
+                inner = _split_container(node, tag)
+                if begins:
+                    groups.append([inner[0]])  # the container itself is a chapter
+                else:
+                    groups[-1].append(inner[0])
+                groups.extend([part] for part in inner[1:])
+                continue
+        groups[-1].append(node)
+    return groups
+
+
+def _begins_with_section(container: Tag, tag: str) -> bool:
+    """True when ``container``'s first content is a ``tag``, at any depth.
+
+    Such a container holds a section from its first line — a Docling page
+    ``<div>`` whose only content is one ``<h2>`` chapter — so it starts a new
+    chapter rather than joining the group in progress.
+    """
+    for child in container.contents:
+        if isinstance(child, Tag):
+            if child.name == tag:
+                return True
+            return _begins_with_section(child, tag) if child.find(tag) else False
+        if str(child).strip():
+            return False  # leading text belongs to the previous section
+    return False
+
+
+def _split_container(container: Tag, tag: str) -> list[_Node]:
+    """Distribute ``container``'s children over the split points inside it.
+
+    Returns one node per group: the leading part stays inside ``container``
+    itself, and every later part moves into a fresh copy of it, so nesting and
+    attributes survive the cut. Returns the container alone when it holds no
+    split point.
+    """
+    parts = [part for part in _split_before(list(container.contents), tag) if part]
+    if len(parts) < 2:
+        return [container]
+    container.clear()
+    for node in parts[0]:
+        container.append(node)
+    out: list[_Node] = [container]
+    for part in parts[1:]:
+        clone = copy.copy(container)
+        clone.clear()  # copy.copy duplicates the children; the clone starts empty
+        for node in part:
+            node.extract()
+            clone.append(node)
+        out.append(clone)
+    return out
+
+
+def _has_content(nodes: Sequence[_Node]) -> bool:
+    """True when the group holds an element or non-whitespace text."""
+    return any(isinstance(node, Tag) or str(node).strip() for node in nodes)
+
+
+def _serialize(nodes: Sequence[_Node]) -> str:
+    """Serialize ``nodes`` in document order, no wrapper."""
+    return "".join(str(node) for node in nodes)
+
+
+def _write_chapter(out_dir: Path, index: int, body: str, lang: str) -> Path:
+    """Write one standalone chapter file and return its path."""
+    path = out_dir / f"chapter-{index:02d}.html"
+    path.write_text(_STANDALONE_TEMPLATE.format(lang=lang, body=body), encoding="utf-8")
+    return path
 
 
 def _strip_repeated_furniture(soup: BeautifulSoup, stats: PostStats) -> None:
