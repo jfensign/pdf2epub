@@ -1,0 +1,8 @@
+html { line-height: 1.5; }
+body { margin: 0; font-size: 1em; hyphens: auto; -webkit-hyphens: auto; }
+p { margin: 0 0 0.6em; text-indent: 0; widows: 2; orphans: 2; }
+h1, h2, h3 { page-break-after: avoid; hyphens: none; }
+img { max-width: 100%; height: auto; page-break-inside: avoid; }
+img.uncropped { max-height: 92vh; }
+table { max-width: 100%; }
+@page { margin: 0; }

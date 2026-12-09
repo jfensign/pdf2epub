@@ -70,6 +70,33 @@ def png_factory():
 
 
 @pytest.fixture
+def profile_stub():
+    """Factory for a minimal :class:`DocProfile` with optional overrides.
+
+    Defaults to the four-page English text-route profile from the Task 10
+    brief; callers override single fields (``profile_stub(lang=Lang.ZH)``)
+    instead of restating all seven.
+    """
+    from pdf2epub.models import DocProfile, Lang, Route
+
+    def _make(**overrides):
+        profile = DocProfile(
+            pages=4,
+            density_median=1500.0,
+            raster_cov=0.0,
+            column_score=0.0,
+            lang=Lang.EN,
+            route=Route.TEXT,
+            metrics={},
+        )
+        for name, value in overrides.items():
+            setattr(profile, name, value)
+        return profile
+
+    return _make
+
+
+@pytest.fixture
 def make_text_pdf():
     """Factory writing a single-column text PDF (English by default)."""
 
