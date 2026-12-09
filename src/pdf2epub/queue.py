@@ -52,13 +52,17 @@ class Queue:
             "SELECT id, src, state, attempts, error FROM jobs WHERE id = ?",
             (job_id,),
         )
-        return self._row_to_job(cur.fetchone())
+        row = cur.fetchone()
+        if row is None:
+            raise KeyError(job_id)
+        return self._row_to_job(row)
 
     def enqueue(self, src: Path) -> Job | None:
         """Insert ``src`` as pending; None if it is already active or done.
 
         A previously ``failed`` row for the same source is reset to
-        ``pending`` and returned, so re-dropping a file retries it.
+        ``pending`` with its ``attempts`` counter back to 0 and its ``error``
+        cleared, so re-dropping a file gives it a fresh retry budget.
         """
         with self._lock:
             cur = self._conn.execute(
@@ -78,7 +82,8 @@ class Queue:
             job_id, state = row
             if JobState(state) is JobState.FAILED:
                 self._conn.execute(
-                    "UPDATE jobs SET state = ? WHERE id = ?",
+                    "UPDATE jobs SET state = ?, attempts = 0, error = NULL"
+                    " WHERE id = ?",
                     (JobState.PENDING.value, job_id),
                 )
                 self._conn.commit()
@@ -113,12 +118,18 @@ class Queue:
             self._conn.commit()
 
     def fail(self, job_id: int, error: str) -> JobState:
-        """Record a failed attempt; requeue while attempts remain."""
+        """Record a failed attempt; requeue while attempts remain.
+
+        Raises ``KeyError`` if ``job_id`` is not in the queue.
+        """
         with self._lock:
             cur = self._conn.execute(
                 "SELECT attempts FROM jobs WHERE id = ?", (job_id,)
             )
-            attempts = cur.fetchone()[0] + 1
+            row = cur.fetchone()
+            if row is None:
+                raise KeyError(job_id)
+            attempts = row[0] + 1
             state = (
                 JobState.PENDING
                 if attempts < self._max_attempts
