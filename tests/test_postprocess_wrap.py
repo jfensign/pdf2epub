@@ -2,9 +2,18 @@
 
 import pytest
 from bs4 import BeautifulSoup
+from bs4.element import Comment
 
 from pdf2epub.models import Lang
 from pdf2epub.postprocess import PostStats, repair_document
+
+
+def _visible_text(html: str) -> str:
+    """Text of ``html`` with comments dropped, whitespace left alone."""
+    soup = BeautifulSoup(html, "html.parser")
+    for node in soup.find_all(string=lambda s: isinstance(s, Comment)):
+        node.extract()
+    return soup.get_text()
 
 
 def test_join_wrapped_paragraph(cfg):
@@ -28,8 +37,9 @@ def test_hyphen_repair(cfg):
 
 def test_cjk_whitespace_removal(cfg):
     html = '<div><p>这是 一个中文 句子。</p></div>'
-    out, _ = repair_document(html, Lang.ZH, cfg)
+    out, stats = repair_document(html, Lang.ZH, cfg)
     assert "这是一个中文句子。" in out
+    assert stats.cjk_spaces == 2  # both ideograph-adjacent spaces were counted
 
 
 # --- join guard rails -------------------------------------------------------
@@ -76,6 +86,21 @@ def test_mixed_lang_join_uses_space(cfg):
     assert "这是第一段 more" in out and stats.joins == 1
 
 
+def test_ideograph_join_drops_space_for_mixed_document(cfg):
+    # Spec §7.4: no space re-insertion between CJK characters, whatever the
+    # document language says.
+    html = "<div><p>第一段结束</p><p>第二段开始</p></div>"
+    out, stats = repair_document(html, Lang.MIXED, cfg)
+    assert "第一段结束第二段开始" in out and stats.joins == 1
+
+
+def test_lang_as_plain_string_still_joins_without_space(cfg):
+    # A Lang round-tripped through the database arrives as the raw value "zh".
+    html = "<div><p>这是第一段</p><p>继续的内容</p></div>"
+    out, stats = repair_document(html, "zh", cfg)  # type: ignore[arg-type]
+    assert "这是第一段继续的内容" in out and stats.joins == 1
+
+
 def test_cascading_join_merges_three_paragraphs(cfg):
     html = "<div><p>one</p><p>two</p><p>three</p></div>"
     out, stats = repair_document(html, Lang.EN, cfg)
@@ -111,6 +136,33 @@ def test_paragraph_containing_image_does_not_merge_forward(cfg):
     html = '<div><p><img src="a.png" />ends without punctuation</p><p>next paragraph</p></div>'
     out, stats = repair_document(html, Lang.EN, cfg)
     assert out.count("<p>") == 2 and stats.joins == 0
+
+
+def test_cjk_strip_removes_nbsp_and_ideographic_space(cfg):
+    html = "<div><p>中文\u00a0句子\u3000尾巴</p></div>"
+    out, stats = repair_document(html, Lang.ZH, cfg)
+    assert "中文句子尾巴" in out and stats.cjk_spaces == 2
+
+
+def test_cjk_strip_keeps_latin_nbsp(cfg):
+    html = "<div><p>latin\u00a0words stay apart</p></div>"
+    out, _ = repair_document(html, Lang.EN, cfg)
+    assert "latin\u00a0words" in out
+
+
+def test_trailing_comment_does_not_block_hyphen_repair(cfg):
+    html = '<div><p>the main-<!-- page 3 anchor --></p><p>stream of thought</p></div>'
+    out, stats = repair_document(html, Lang.EN, cfg)
+    assert stats.hyphen_repairs == 1 and stats.joins == 1
+    assert "mainstream of thought" in " ".join(_visible_text(out).split())
+    assert "main-" not in out
+
+
+def test_trailing_whitespace_and_comment_do_not_block_hyphen_repair(cfg):
+    html = '<div><p>the main-  <!-- anchor -->\n</p><p>stream of thought</p></div>'
+    out, stats = repair_document(html, Lang.EN, cfg)
+    assert stats.hyphen_repairs == 1
+    assert "mainstream of thought" in " ".join(_visible_text(out).split())
 
 
 def test_children_are_preserved_across_join(cfg):
@@ -153,10 +205,11 @@ def test_cjk_strip_does_not_touch_latin_spaces(cfg):
 # --- contract ---------------------------------------------------------------
 
 
-def test_returns_body_fragment_without_html_wrapper(cfg):
+def test_returns_fragment_without_html_or_body_wrapper(cfg):
     html = '<div><p>just a paragraph</p></div>'
     out, _ = repair_document(html, Lang.EN, cfg)
     assert "<html" not in out and "<head" not in out and "<div>" in out
+    assert "<body" not in out and "</body>" not in out
 
 
 def test_untouched_document_reports_zero_counters(cfg):

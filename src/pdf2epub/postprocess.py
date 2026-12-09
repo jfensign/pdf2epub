@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass
 
 from bs4 import BeautifulSoup, Doctype, FeatureNotFound, NavigableString, Tag
-from bs4.element import Comment
+from bs4.element import Comment, ProcessingInstruction
 
 from pdf2epub.config import Config
 from pdf2epub.models import Lang
@@ -22,11 +22,18 @@ from pdf2epub.models import Lang
 SENTENCE_FINAL = ".!?;:—\"'»”’"
 
 # Maximum visible length of a paragraph that still looks like a wrapped line.
+# Deliberate exemption: the hyphen rule in _merge() is NOT gated by this
+# threshold — soft-hyphenated PDF lines routinely exceed 60 visible characters,
+# and only a real wrap leaves a trailing "-" followed by a lowercase fragment.
 WRAP_MAX_CHARS = 60
 
 _BLOCKISH = {"img", "h1", "h2", "h3", "h4", "h5", "h6"}
 
-_CJK_SPACE_RUN = re.compile(r"[ \t\r\n\f\v]+")
+# Comment/Doctype/PI subclasses are yielded by ``find_all(string=True)`` but are
+# not visible text, so the node walks below skip them.
+_MARKUP = (Comment, Doctype, ProcessingInstruction)
+
+_CJK_SPACE_RUN = re.compile(r"\s+")
 
 
 @dataclass
@@ -45,9 +52,10 @@ class PostStats:
 def repair_document(html: str, lang: Lang, cfg: Config) -> tuple[str, PostStats]:
     """Repair an HTML fragment, returning the fragment and stage counters.
 
-    The result is the ``<body>`` contents (or the input fragment when the
-    parser synthesised no ``<body>``); the ``<html>``/``<head>`` wrapper is
-    added by the packaging stage (Task 6).
+    The result is the contents of the parser's ``<body>`` with no
+    ``<html>``/``<head>``/``<body>`` wrapper — the wrapper is added by the
+    packaging stage (Task 6). When the parser synthesised no ``<body>``, the
+    input fragment is returned unchanged.
     """
     soup = _parse(html)
     stats = _join_wrapped_lines(soup, lang)
@@ -56,7 +64,8 @@ def repair_document(html: str, lang: Lang, cfg: Config) -> tuple[str, PostStats]
     #   stats.headings_mapped = _map_headings(soup, lang, stats)   # Task 6
     #   stats.chapters_split = _split_chapters(soup, cfg, stats)   # Task 6
     body = soup.body
-    return (str(body) if body is not None else str(soup)), stats
+    fragment = "".join(str(child) for child in body.contents) if body else str(soup)
+    return fragment, stats
 
 
 def _parse(html: str) -> BeautifulSoup:
@@ -146,7 +155,7 @@ def _merge(first: Tag, second: Tag, lang: Lang, stats: PostStats) -> bool:
         return True
     if a[-1] in SENTENCE_FINAL or len(a) > WRAP_MAX_CHARS:
         return False
-    separator = "" if lang is Lang.ZH else " "
+    separator = "" if lang == Lang.ZH or (_is_cjk(a[-1]) and _is_cjk(b[0])) else " "
     _append_contents(first, second, separator=separator)
     stats.joins += 1
     return True
@@ -165,9 +174,18 @@ def _append_contents(target: Tag, source: Tag, separator: str) -> None:
     source.decompose()
 
 
+def _text_nodes(element: Tag) -> list[NavigableString]:
+    """Visible text nodes of ``element`` in document order, markup excluded."""
+    return [
+        node
+        for node in element.find_all(string=True)
+        if isinstance(node, NavigableString) and not isinstance(node, _MARKUP)
+    ]
+
+
 def _strip_trailing(element: Tag, char: str) -> None:
     """Drop trailing ``char`` (and surrounding whitespace) from ``element``."""
-    for node in reversed(list(element.find_all(string=True))):
+    for node in reversed(_text_nodes(element)):
         text = str(node)
         stripped = text.rstrip()
         if not stripped:
@@ -185,11 +203,7 @@ def _is_cjk(char: str) -> bool:
 
 def _strip_cjk_spaces(paragraph: Tag) -> int:
     """Delete whitespace runs sitting between two ideographs inside ``p``."""
-    nodes = [
-        node
-        for node in paragraph.find_all(string=True)
-        if isinstance(node, NavigableString) and not isinstance(node, (Comment, Doctype))
-    ]
+    nodes = _text_nodes(paragraph)
     if not nodes:
         return 0
     texts = [str(node) for node in nodes]
