@@ -42,6 +42,20 @@ def cfg(tmp_path):
 
 
 @pytest.fixture
+def cfg_env(tmp_path, monkeypatch):
+    """Point every ``PDF2EPUB_*`` env var at ``tmp_path`` dirs for ``Config.from_env()``."""
+    for name, sub in (
+        ("PDF2EPUB_INBOX", "inbox"),
+        ("PDF2EPUB_LIBRARY", "library"),
+        ("PDF2EPUB_QUARANTINE", "quarantine"),
+        ("PDF2EPUB_WORK", "work"),
+        ("PDF2EPUB_DB", "work/jobs.sqlite3"),
+    ):
+        monkeypatch.setenv(name, str(tmp_path / sub))
+    return tmp_path
+
+
+@pytest.fixture
 def tmp_cfg(cfg):
     """``cfg`` with the inbox/library/quarantine/work directories created."""
     for path in (cfg.inbox, cfg.library, cfg.quarantine, cfg.work):
