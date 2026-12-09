@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import NamedTuple
 
 from pdf2epub.config import Config
 
@@ -45,6 +46,19 @@ class PrepassError(RuntimeError):
     """
 
 
+class PrepassResult(NamedTuple):
+    """Outcome of a prepass: the OCR'd pdf and, when countable, its pages.
+
+    ``pages`` is read from the produced pdf so the pipeline can judge
+    extraction yield per page (spec §7.3) on the document it actually
+    extracted. It is ``None`` when the page count could not be read — the
+    count is informational, so a failure to count never fails a prepass.
+    """
+
+    pdf: Path
+    pages: int | None = None
+
+
 def _lang_tokens(langs: tuple[str, ...]) -> list[str]:
     """Split, strip and drop empty language tokens (``"eng , chi_sim"`` -> two)."""
     tokens: list[str] = []
@@ -62,8 +76,11 @@ def prepass(
     workdir: Path,
     oversample: float | None = None,
     langs: tuple[str, ...] | None = None,
-) -> Path:
-    """Run the ocrmypdf prepass on ``src``; return the OCR'd PDF in ``workdir``."""
+) -> PrepassResult:
+    """Run the ocrmypdf prepass on ``src``; return its pdf and page count.
+
+    Raises :class:`PrepassError` on any failure; it never falls back to ``src``.
+    """
     dst = workdir / "ocr.pdf"
     effective_oversample = cfg.oversample if oversample is None else oversample
     effective_langs = cfg.ocr_languages if langs is None else langs
@@ -122,4 +139,14 @@ def prepass(
             f"ocrmypdf exited 0 but produced no output at {dst} "
             f"(stderr tail: {(result.stderr or '').strip()[-200:]})"
         )
-    return dst
+    return PrepassResult(pdf=dst, pages=_page_count(dst))
+
+
+def _page_count(pdf: Path) -> int | None:
+    """Count pages in ``pdf``, or None if it cannot be opened or parsed."""
+    try:
+        from pypdf import PdfReader
+
+        return len(PdfReader(pdf).pages)
+    except Exception:  # noqa: BLE001 - counting pages is best-effort by design
+        return None

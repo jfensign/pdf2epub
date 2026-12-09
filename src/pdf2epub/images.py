@@ -32,10 +32,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-# Default skip threshold when the Config in use has no ``keep_below_kb`` field
-# (spec 7.6: images already under 100 KB are copied unchanged, not transcoded).
-_DEFAULT_KEEP_BELOW_KB = 100
-
 # Docling table crops (any basename matching the glob ``_tab*.png``):
 # copy byte-verbatim. Matched against ``src.name`` so path separators cannot
 # affect anchoring.
@@ -74,7 +70,7 @@ def optimize_images(images_dir: Path, out_dir: Path, cfg: Config) -> dict[str, s
     copied unchanged rather than crashing the pipeline.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
-    keep_below_bytes = getattr(cfg, "keep_below_kb", _DEFAULT_KEEP_BELOW_KB) * 1024
+    keep_below_bytes = cfg.keep_below_kb * 1024
     manifest: dict[str, str] = {}
     claimed: set[str] = set()
     for src in sorted(p for p in images_dir.iterdir() if p.is_file()):

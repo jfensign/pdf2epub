@@ -34,6 +34,7 @@ class Config:
     oversample: float = 2.0
     image_max_edge: int = 1600
     image_jpeg_quality: int = 88
+    keep_below_kb: int = 100
     chapter_split_kb: int = 120
     device: str = "cuda"
     epubcheck_jar: Path = _ROOT / "tools" / "epubcheck.jar"
@@ -72,6 +73,7 @@ class Config:
             oversample=float(env.get("PDF2EPUB_OVERSAMPLE", 2.0)),
             image_max_edge=int(env.get("PDF2EPUB_IMAGE_MAX_EDGE", 1600)),
             image_jpeg_quality=int(env.get("PDF2EPUB_JPEG_QUALITY", 88)),
+            keep_below_kb=int(env.get("PDF2EPUB_KEEP_BELOW_KB", 100)),
             chapter_split_kb=int(env.get("PDF2EPUB_CHAPTER_SPLIT_KB", 120)),
             device=env.get("PDF2EPUB_DEVICE", "cuda"),
             epubcheck_jar=Path(env.get("EPUBCHECK_JAR", _ROOT / "tools" / "epubcheck.jar")),

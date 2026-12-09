@@ -33,7 +33,12 @@ class WorkerError(Exception):
 
 @dataclass
 class Intermediate:
-    """Extraction artifacts on disk plus the metadata for §8.1 telemetry."""
+    """Extraction artifacts on disk plus the metadata for §8.1 telemetry.
+
+    ``meta`` carries the worker's ``intermediate.json`` verbatim, plus a
+    ``warnings`` key holding the child's stderr tail whenever it exited 0 but
+    still had something to say.
+    """
 
     html_path: Path
     images_dir: Path
@@ -103,5 +108,12 @@ def run_worker(
         raise WorkerError(f"unreadable intermediate.json for {pdf}: {exc}") from exc
     if not isinstance(meta, dict):
         raise WorkerError(f"unreadable intermediate.json for {pdf}: not an object")
+    # A child can exit 0 while complaining — docling logs ``PARTIAL_SUCCESS`` and
+    # model-download trouble to stderr — so the tail rides along instead of being
+    # discarded. Truncated like the failure path, and never overwriting a
+    # ``warnings`` field the worker chose to write itself.
+    tail = (completed.stderr or "").strip()[-STDERR_TAIL_CHARS:]
+    if tail:
+        meta.setdefault("warnings", tail)
     images_dir.mkdir(parents=True, exist_ok=True)
     return Intermediate(html_path=html_path, images_dir=images_dir, meta=meta)

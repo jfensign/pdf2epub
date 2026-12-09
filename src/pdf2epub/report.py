@@ -1,9 +1,11 @@
 """Per-job conversion report (spec §8).
 
-Every job gets ``<library>/<slug>-<digest8>.report.md`` plus a machine-readable
-``.json`` twin — whether it succeeded, escalated, or was rejected. The dataclasses
-here are produced by :mod:`pdf2epub.pipeline` and are the schema for the CLI exit
-codes and the service's queue transitions.
+The report is the job's sidecar — ``<stem>.report.md`` plus a machine-readable
+``.json`` twin, written next to the artifact the job produced: beside the
+``.epub`` in ``library/`` on success, beside the quarantined ``.pdf`` in
+``quarantine/`` otherwise (spec §8). The dataclasses here are produced by
+:mod:`pdf2epub.pipeline` and are the schema for the CLI exit codes and the
+service's queue transitions.
 """
 
 from __future__ import annotations

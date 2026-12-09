@@ -10,6 +10,7 @@ def test_defaults(tmp_path, monkeypatch):
     cfg = Config.from_env({})
     assert cfg.settle_seconds == 5.0
     assert cfg.max_attempts == 2
+    assert cfg.keep_below_kb == 100
     assert cfg.ocr_languages == ("eng", "chi_sim")
     assert cfg.force_route is None
 
@@ -20,9 +21,10 @@ def test_env_overrides(tmp_path):
         "PDF2EPUB_QUARANTINE": "/q", "PDF2EPUB_WORK": "/w",
         "EPUBCHECK_JAR": "/opt/epubcheck.jar", "PDF2EPUB_CSS": "/opt/r.css",
         "PDF2EPUB_OCR_LANGS": "deu,eng", "PDF2EPUB_FORCE_ROUTE": "layout",
-        "PDF2EPUB_JOB_TIMEOUT": "60",
+        "PDF2EPUB_JOB_TIMEOUT": "60", "PDF2EPUB_KEEP_BELOW_KB": "42",
     })
     assert cfg.inbox == Path("/in")
     assert cfg.ocr_languages == ("deu", "eng")
+    assert cfg.keep_below_kb == 42
     assert cfg.force_route is Route.LAYOUT
     assert cfg.job_timeout_seconds == 60

@@ -52,7 +52,7 @@ def pipeline_options(route: Route, force_ocr: bool, device: str):
     # PdfPipelineOptions exposes no do_layout field; set it only when present so
     # the LAYOUT intent survives an API change instead of raising TypeError.
     if hasattr(opts, "do_layout"):
-        opts.do_layout = route is Route.LAYOUT
+        opts.do_layout = route is Route.LAYOUT  # pyright: ignore[reportAttributeAccessIssue]
     _apply_device(opts, device)
     return opts
 
@@ -61,7 +61,9 @@ def _apply_device(opts, device: str) -> None:
     try:
         from docling.datamodel.accelerator_options import AcceleratorOptions  # pyright: ignore[reportMissingImports]
     except ImportError:  # older docling exposed it only on pipeline_options
-        from docling.datamodel.pipeline_options import AcceleratorOptions  # pyright: ignore[reportMissingImports]
+        from docling.datamodel import pipeline_options as _pipeline_options
+
+        AcceleratorOptions = _pipeline_options.AcceleratorOptions  # pyright: ignore[reportPrivateImportUsage]
 
     for field in ("accelerator_options", "accelerator"):
         if hasattr(opts, field):
@@ -120,7 +122,9 @@ def write_images(document, images_dir: Path) -> int:
 
 def export_document(document, images_dir: Path) -> str:
     """Serialize the document to HTML with pictures written into ``images_dir``."""
-    from docling_core.types.doc import ImageRefMode  # pyright: ignore[reportMissingImports]
+    from docling_core.types.doc.base import (  # pyright: ignore[reportMissingImports]
+        ImageRefMode,
+    )
     export = document.export_to_html
     params = inspect.signature(export).parameters
     if "image_dir" in params:
@@ -141,8 +145,13 @@ def run_extraction(
 ) -> Intermediate:
     """Convert one PDF with docling into ``document.html`` plus ``images/``."""
     from docling.datamodel.base_models import InputFormat  # pyright: ignore[reportMissingImports]
-    from docling.datamodel.pipeline_options import PdfFormatOption  # pyright: ignore[reportMissingImports]
-    from docling.document_converter import DocumentConverter  # pyright: ignore[reportMissingImports]
+
+    # PdfFormatOption lives in docling.document_converter as of docling 2.157;
+    # docling.datamodel.pipeline_options no longer re-exports it.
+    from docling.document_converter import (  # pyright: ignore[reportMissingImports]
+        DocumentConverter,
+        PdfFormatOption,
+    )
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -151,7 +160,10 @@ def run_extraction(
 
     opts = pipeline_options(route, force_ocr, device)
     converter = DocumentConverter(
-        format_to_options={InputFormat.PDF: PdfFormatOption(pipeline_options=opts)}
+        # docling 2.157 names this argument ``format_options`` (it was
+        # ``format_to_options`` in the version this module was first written
+        # against, which is what the integration test used to fail on).
+        format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=opts)}
     )
     result = converter.convert(str(pdf))
     document = _checked_document(result, pdf)

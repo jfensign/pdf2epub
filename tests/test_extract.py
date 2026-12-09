@@ -96,6 +96,36 @@ def test_run_worker_empty_output_is_error(cfg, monkeypatch, tmp_path):
         run_worker(Path("/x/a.pdf"), Route.TEXT, False, cfg, tmp_path)
 
 
+def test_run_worker_carries_stderr_tail_on_success(cfg, monkeypatch, tmp_path):
+    """Exit 0 with complaints (docling ``PARTIAL_SUCCESS``) must not be silence."""
+    out = tmp_path / "extract"
+
+    def fake_run(cmd, timeout=None, **kw):
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "document.html").write_text("<p>ok</p>")
+        (out / "intermediate.json").write_text('{"pages": 1, "chars": 10}')
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="y" * 5000 + "PARTIAL_SUCCESS")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    inter = run_worker(Path("/x/a.pdf"), Route.TEXT, False, cfg, tmp_path)
+    assert inter.meta["warnings"].endswith("PARTIAL_SUCCESS")
+    assert len(inter.meta["warnings"]) <= 2000  # same tail bound as the failure path
+
+
+def test_run_worker_success_without_stderr_has_no_warnings(cfg, monkeypatch, tmp_path):
+    out = tmp_path / "extract"
+
+    def fake_run(cmd, timeout=None, **kw):
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "document.html").write_text("<p>ok</p>")
+        (out / "intermediate.json").write_text('{"pages": 1, "chars": 10}')
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="   ")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    inter = run_worker(Path("/x/a.pdf"), Route.TEXT, False, cfg, tmp_path)
+    assert "warnings" not in inter.meta
+
+
 # --- worker CLI: pdf2epub.worker.main ---------------------------------------
 
 
@@ -261,11 +291,16 @@ def test_pipeline_options_route_mapping(monkeypatch, route, force_ocr, do_ocr, d
 
 
 def test_pipeline_options_sets_do_layout_only_when_supported(monkeypatch):
+    def layout_option(route):
+        # ``do_layout`` only exists on newer docling, so the fake sets it
+        # dynamically; read it through getattr to keep the checker off the fake.
+        return getattr(worker.pipeline_options(route, False, "cpu"), "do_layout", None)
+
     _install_fake_docling(monkeypatch, with_do_layout=True)
-    assert worker.pipeline_options(Route.LAYOUT, False, "cpu").do_layout is True
-    assert worker.pipeline_options(Route.TEXT, False, "cpu").do_layout is False
+    assert layout_option(Route.LAYOUT) is True
+    assert layout_option(Route.TEXT) is False
     _install_fake_docling(monkeypatch, with_do_layout=False)
-    assert not hasattr(worker.pipeline_options(Route.LAYOUT, False, "cpu"), "do_layout")
+    assert layout_option(Route.LAYOUT) is None
 
 
 # --- worker internals: intermediate metadata and image fallback -------------

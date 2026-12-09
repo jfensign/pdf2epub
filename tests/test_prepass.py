@@ -37,7 +37,8 @@ def test_command_construction(cfg, tmp_path, monkeypatch):
     seen: dict = {}
     monkeypatch.setattr(subprocess, "run", _fake_run_factory(seen))
 
-    out = prepass(Path("/x/a.pdf"), cfg, tmp_path, oversample=3.0)
+    out, pages = prepass(Path("/x/a.pdf"), cfg, tmp_path, oversample=3.0)
+    assert pages is None  # the faked output is a 13-byte stub, not a parseable pdf
 
     # Exact flag list verified against ocrmypdf 17.4.2 on this host.
     assert seen["cmd"] == [
@@ -230,9 +231,10 @@ def test_prepass_produces_text_layer(raster_scan_pdf, cfg, tmp_path):
     # test_missing_chi_sim_traineddata_is_a_real_constraint below.
     src = raster_scan_pdf
     src_hash = hashlib.sha256(src.read_bytes()).hexdigest()
-    out = prepass(src, replace(cfg, device="cpu"), tmp_path / "work", langs=("eng",))
+    out, pages = prepass(src, replace(cfg, device="cpu"), tmp_path / "work", langs=("eng",))
 
     assert out.exists()
+    assert pages == len(PdfReader(str(out)).pages)
     assert out != src
     assert out.parent == tmp_path / "work"
     assert hashlib.sha256(src.read_bytes()).hexdigest() == src_hash  # input untouched
