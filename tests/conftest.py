@@ -50,6 +50,26 @@ def tmp_cfg(cfg):
 
 
 @pytest.fixture
+def png_factory():
+    """Factory saving a PNG of ``(w, h)`` filled with random noise.
+
+    Noise keeps the file poorly compressible so test images stay above
+    ``keep_below_kb`` unless intentionally made tiny.
+    """
+    from PIL import Image
+
+    def _make(path, w: int, h: int, mode: str = "RGB") -> Path:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        bands = 4 if mode == "RGBA" else 3
+        im = Image.frombytes(mode, (w, h), os.urandom(w * h * bands))
+        im.save(path, "PNG", compress_level=1)
+        return path
+
+    return _make
+
+
+@pytest.fixture
 def make_text_pdf():
     """Factory writing a single-column text PDF (English by default)."""
 
