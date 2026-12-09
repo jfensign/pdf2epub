@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
 import shutil
 import time
@@ -23,14 +24,14 @@ from pdf2epub.classify import (
     profile_pdf,
 )
 from pdf2epub.config import Config
-from pdf2epub.extract import Intermediate, WorkerError, WorkerTimeout, run_worker
+from pdf2epub.extract import Intermediate, run_worker
 from pdf2epub.images import apply_manifest, externalize_data_uris, optimize_images
 from pdf2epub.models import DocProfile, Route
-from pdf2epub.ocr_prepass import PrepassError, prepass
-from pdf2epub.package import PackageError, book_meta, build_epub
+from pdf2epub.ocr_prepass import prepass
+from pdf2epub.package import book_meta, build_epub
 from pdf2epub.postprocess import repair_document, split_chapters
-from pdf2epub.report import Attempt, ReportData, write_report
-from pdf2epub.validate import GateResult, GateUnavailable, epubcheck
+from pdf2epub.report import Attempt, GateReport, ReportData, write_report
+from pdf2epub.validate import GateUnavailable, epubcheck
 
 log = logging.getLogger("pdf2epub.pipeline")
 
@@ -99,9 +100,29 @@ def publish_name(src: Path) -> str:
     cannot overwrite each other, and re-processing the same file yields the same
     name (idempotent republish).
     """
-    digest = hashlib.sha256(src.read_bytes()).hexdigest()[:DIGEST_LEN]
+    digest = sha256_of(src)[:DIGEST_LEN]
     slug = re.sub(r"[^\w.\-]+", "-", src.stem).strip("-")[:SLUG_MAX_LEN]
     return f"{slug or 'document'}-{digest}.epub"
+
+
+def sha256_of(path: Path) -> str:
+    """Hex SHA-256 of a file's bytes — identity for names and collision checks."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def wipe_dir(path: Path) -> None:
+    """Delete ``path`` if it exists, logging instead of raising when it cannot go.
+
+    A stale scratch tree is the precondition for shipping another book's images,
+    so every attempt wipes its directories first; a wipe that fails (permissions
+    on a bind mount) is logged rather than aborting the job.
+    """
+    if not path.exists():
+        return
+    try:
+        shutil.rmtree(path)
+    except OSError as exc:
+        log.warning("could not clear stale scratch dir %s: %s", path, exc)
 
 
 def workdir_for(src: Path, cfg: Config) -> Path:
@@ -115,9 +136,26 @@ class _Outcome:
     """What one successful attempt produced, before publishing."""
 
     epub: Path
-    gate: GateResult | None
+    gate: GateReport
     chars_per_page: float
     profile: DocProfile
+    warnings: tuple[str, ...] = ()
+
+
+def _worker_warnings(meta: dict) -> tuple[str, ...]:
+    """The extraction worker's complaints, normalised to one string per line.
+
+    :mod:`pdf2epub.extract` stores the worker's stderr tail as a string, while a
+    worker may write its own ``warnings`` field as a list, so both shapes are
+    flattened for the log line and the report.
+    """
+    raw = meta.get("warnings")
+    if raw is None:
+        return ()
+    items = raw if isinstance(raw, (list, tuple)) else [raw]
+    return tuple(
+        stripped for item in items for stripped in str(item).splitlines() if stripped.strip()
+    )
 
 
 def _chars_per_page(meta: dict, ocr_pages: int | None) -> float:
@@ -171,13 +209,25 @@ def _postprocess(
     return epub
 
 
-def _gate(epub: Path, cfg: Config) -> GateResult | None:
-    """EPUBCheck, if installed. An unavailable gate warns and never blocks (spec §7.5)."""
+def _gate(epub: Path, cfg: Config) -> GateReport:
+    """EPUBCheck as a report-ready verdict (spec §7.5).
+
+    An unavailable gate never blocks publication — that is policy — but it is
+    recorded as ``status="unavailable"`` with the reason, so a book that shipped
+    unvalidated is distinguishable from one that passed in every report.
+    """
     try:
-        return epubcheck(epub, cfg.epubcheck_jar)
+        result = epubcheck(epub, cfg.epubcheck_jar)
     except GateUnavailable as exc:
-        log.warning("EPUBCheck skipped: %s", exc)
-        return None
+        log.warning("EPUBCheck unavailable, publishing unvalidated: %s", exc)
+        return GateReport(status="unavailable", reason=str(exc))
+    return GateReport(
+        status="ok" if result.ok else "failed",
+        ok=result.ok,
+        errors=result.errors,
+        warnings=result.warnings,
+        output=result.output,
+    )
 
 
 def _attempt(
@@ -193,6 +243,14 @@ def _attempt(
     used_profile = profile
     ocr_pages: int | None = None
 
+    # ``workdir_for`` keys on the inbox *path*, so re-dropping a different PDF
+    # under the same name reuses this scratch tree — and both the extraction
+    # worker and ``package._stage_images`` keep files that already exist. Wipe
+    # the attempt's directories first, or the previous book's images and cover
+    # can ride along into this one.
+    wipe_dir(workdir / f"extract{number}")
+    wipe_dir(workdir / f"build{number}")
+
     if plan.route is Route.SCAN:
         # Prepass first, then classify the OCR'd file and continue with *that*
         # route (spec §7.4) — the worker never sees an image-only page.
@@ -206,7 +264,7 @@ def _attempt(
         plan = replace(plan, route=route)
 
     inter = run_worker(source, plan.route, plan.force_ocr, cfg, workdir / f"extract{number}")
-    warnings = inter.meta.get("warnings")
+    warnings = _worker_warnings(inter.meta)
     if warnings:
         # Exit 0 is not the same as a clean run; keep the complaint visible.
         log.warning("%s: extraction worker reported trouble: %s", src.name, warnings)
@@ -220,17 +278,17 @@ def _attempt(
     epub = _postprocess(
         inter, source, used_profile, cfg, workdir / f"build{number}", meta_src_pdf=src
     )
-    return _Outcome(epub, _gate(epub, cfg), chars, used_profile)
+    return _Outcome(epub, _gate(epub, cfg), chars, used_profile, warnings)
 
 
 def _reject(src: Path, cfg: Config, data: ReportData) -> ConvertResult:
     """Quarantine ``src``, write its report, and return a failed result."""
     cfg.quarantine.mkdir(parents=True, exist_ok=True)
     target = cfg.quarantine / src.name
-    if target.exists() and target.stat().st_size != src.stat().st_size:
-        # Never silently overwrite a different quarantined file with the same name.
-        digest = hashlib.sha256(src.read_bytes()).hexdigest()[:DIGEST_LEN]
-        target = cfg.quarantine / f"{src.stem}-{digest}{src.suffix}"
+    if target.exists() and sha256_of(target) != sha256_of(src):
+        # Same name, different bytes: keep both copies instead of overwriting the
+        # earlier one (equal size would otherwise hide a different book).
+        target = cfg.quarantine / f"{src.stem}-{sha256_of(src)[:DIGEST_LEN]}{src.suffix}"
     shutil.copyfile(src, target)
     data.quarantine = target
     log.warning("quarantined %s: %s", src, data.error)
@@ -265,21 +323,17 @@ def convert_file(src: Path, cfg: Config) -> ConvertResult:
 
     log.info("%s: %d pages, route=%s", src.name, profile.pages, profile.route.value)
     last_error: str | None = None
-    last_gate: GateResult | None = None
+    last_gate: GateReport | None = None
 
     for number in range(1, cfg.max_attempts + 1):
         plan = escalation(profile, number)
         began = time.monotonic()
         try:
             outcome = _attempt(src, cfg, workdir, profile, plan, number)
-        except (
-            WorkerError,
-            WorkerTimeout,
-            PrepassError,
-            PackageError,
-            ConversionError,
-            OSError,
-        ) as exc:
+        except Exception as exc:  # noqa: BLE001
+            # Any failure is an attempt failure, including the unexpected ones:
+            # "never raises for a bad input" only holds if nothing escapes here,
+            # so a bug still lands as a quarantined file plus a report.
             last_error = f"{type(exc).__name__}: {exc}"
             attempts.append(
                 Attempt(number, plan.route, plan.force_ocr, plan.oversample,
@@ -290,9 +344,10 @@ def convert_file(src: Path, cfg: Config) -> ConvertResult:
 
         attempts.append(
             Attempt(number, outcome.profile.route, plan.force_ocr, plan.oversample,
-                    time.monotonic() - began, outcome.chars_per_page, None)
+                    time.monotonic() - began, outcome.chars_per_page, None,
+                    outcome.warnings)
         )
-        if outcome.gate is not None and not outcome.gate.ok:
+        if outcome.gate.status == "failed":
             # A broken book is an attempt failure, never a publish (spec §7.5).
             last_gate = outcome.gate
             last_error = (
@@ -304,7 +359,11 @@ def convert_file(src: Path, cfg: Config) -> ConvertResult:
 
         cfg.library.mkdir(parents=True, exist_ok=True)
         published = cfg.library / publish_name(src)
-        shutil.copyfile(outcome.epub, published)
+        # Publish atomically: copy to a scratch name, then rename, so a reader or
+        # a library sync never opens a half-written EPUB.
+        staging = published.with_suffix(".epub.tmp")
+        shutil.copyfile(outcome.epub, staging)
+        os.replace(staging, published)
         data = ReportData(outcome.profile, attempts, outcome.gate, published,
                           None, None, elapsed())
         # Same stem as the EPUB, so a book and its report stay paired (spec §8).

@@ -114,6 +114,28 @@ def test_process_one_records_an_error(tmp_cfg):
     assert q._get(job.id).error
 
 
+def test_error_message_names_both_the_failure_and_the_copy(tmp_cfg):
+    """N1: when a job both failed and quarantined, the queue row says both.
+
+    The queue row is the only place an operator reads failures, and the two halves
+    answer different questions: why the book failed, and where the bytes went.
+    """
+    q = Queue(tmp_cfg.db, max_attempts=1)
+    job = q.enqueue(tmp_cfg.inbox / "junk.pdf")
+    assert job is not None
+    copy = tmp_cfg.quarantine / "junk-1a2b3c4d.pdf"
+    copy.write_bytes(b"not a pdf")
+    result = ConvertResult(
+        False, None, [], copy, "NotPdfError: no %PDF header in the first 1024 bytes"
+    )
+    svc = Service(tmp_cfg, q, convert=lambda s, c: result)
+    assert svc.process_one() is True
+    assert q._get(job.id).error == (
+        "NotPdfError: no %PDF header in the first 1024 bytes"
+        " (quarantined as junk-1a2b3c4d.pdf)"
+    )
+
+
 def test_process_one_survives_a_raising_convert(tmp_cfg):
     """An unexpected exception is a failed job, not a crashed service or a stuck job."""
     q = Queue(tmp_cfg.db, max_attempts=1)

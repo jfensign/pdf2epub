@@ -102,6 +102,9 @@ def test_pdf_in_becomes_valid_epub_out(running_service):
 
     data = json.loads(report.read_text())
     # Real report.json keys (pipeline.ReportData -> dataclasses.asdict).
+    assert data["gate"]["status"] == "ok", (
+        f"epubcheck gate did not run inside the image: {data['gate']}"
+    )
     assert data["gate"]["ok"] is True, f"epubcheck gate failed: {data['gate']}"
     assert data["gate"]["errors"] == 0, f"gate errors: {data['gate']['errors']}"
     assert data["published"] is not None and Path(data["published"]).name == epub.name

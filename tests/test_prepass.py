@@ -2,9 +2,11 @@
 
 Unit tests monkeypatch ``subprocess.run`` and assert the exact VERIFIED
 command shape for ocrmypdf 17.4.2 on this host (no --skip-text, int
---oversample, repeated -l flags, no --clean, --optimize 1, -j 1), plus
-the fail-loud contract: every prepass failure mode raises
-:class:`PrepassError` instead of returning an un-OCRed pdf.
+--oversample, repeated -l flags, --optimize 1, -j 1), plus the fail-loud
+contract: every prepass failure mode raises :class:`PrepassError` instead of
+returning an un-OCRed pdf. ``--clean`` is the one host-dependent flag: it is
+only passed when ``unpaper`` is on ``PATH``, so the assertions go through
+:func:`ocrmypdf_flags` rather than a hard-coded list.
 """
 
 from __future__ import annotations
@@ -19,8 +21,20 @@ import fitz
 import pytest
 from pypdf import PdfReader
 
+from pdf2epub import ocr_prepass
 from pdf2epub.config import Config
-from pdf2epub.ocr_prepass import PrepassError, prepass
+from pdf2epub.ocr_prepass import PrepassError, ocrmypdf_flags, prepass
+
+
+def _stub_unpaper(monkeypatch, present: bool) -> None:
+    """Pin the ``unpaper`` probe so flag assertions do not depend on the host."""
+    monkeypatch.setattr(
+        ocr_prepass.shutil,
+        "which",
+        lambda prog: "/usr/bin/unpaper"
+        if present and prog == ocr_prepass.UNPAPER_PROG
+        else None,
+    )
 
 
 def _fake_run_factory(seen: dict):
@@ -36,6 +50,7 @@ def _fake_run_factory(seen: dict):
 def test_command_construction(cfg, tmp_path, monkeypatch):
     seen: dict = {}
     monkeypatch.setattr(subprocess, "run", _fake_run_factory(seen))
+    _stub_unpaper(monkeypatch, present=False)
 
     out, pages = prepass(Path("/x/a.pdf"), cfg, tmp_path, oversample=3.0)
     assert pages is None  # the faked output is a 13-byte stub, not a parseable pdf
@@ -59,6 +74,42 @@ def test_command_construction(cfg, tmp_path, monkeypatch):
     assert out == tmp_path / "ocr.pdf"
 
 
+def test_clean_flag_follows_unpaper_on_path():
+    """``--clean`` needs unpaper: the image installs it, a bare host need not.
+
+    The verified list is pinned for both branches, and the probe (``clean=None``)
+    is checked against the stubbed PATH separately, so neither assertion depends on
+    what happens to be installed here.
+    """
+    verified = [
+        "--output-type", "pdf",
+        "--force-ocr",
+        "--oversample", "3",
+        "--deskew",
+        "--jpeg-quality", "60",
+        "--optimize", "1",
+        "-j", "1",
+    ]
+    assert ocrmypdf_flags("3", ("eng", "chi_sim"), clean=False) == verified + [
+        "-l",
+        "eng",
+        "-l",
+        "chi_sim",
+    ]
+    assert "--skip-text" not in ocrmypdf_flags("3", (), clean=False)
+    after_deskew = verified.index("--deskew") + 1
+    assert ocrmypdf_flags("3", (), clean=True)[:after_deskew] == verified[:after_deskew]
+    assert ocrmypdf_flags("3", (), clean=True)[after_deskew] == "--clean"
+
+
+def test_clean_flag_probe_reads_path(monkeypatch):
+    """With no explicit ``clean``, the flag tracks ``shutil.which('unpaper')``."""
+    _stub_unpaper(monkeypatch, present=False)
+    assert "--clean" not in ocrmypdf_flags("3", ())
+    _stub_unpaper(monkeypatch, present=True)
+    assert "--clean" in ocrmypdf_flags("3", ())
+
+
 def test_defaults_come_from_config(cfg, tmp_path, monkeypatch):
     seen: dict = {}
     monkeypatch.setattr(subprocess, "run", _fake_run_factory(seen))
@@ -68,7 +119,7 @@ def test_defaults_come_from_config(cfg, tmp_path, monkeypatch):
     c = seen["cmd"]
     assert c[c.index("--oversample") + 1] == "2"  # cfg.oversample == 2.0 -> int
     assert "--skip-text" not in c
-    assert "--clean" not in c
+    assert ("--clean" in c) == (shutil.which("unpaper") is not None)
     langs = [c[i + 1] for i, p in enumerate(c) if p == "-l"]
     assert langs == list(cfg.ocr_languages)
 

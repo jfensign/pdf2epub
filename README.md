@@ -2,8 +2,13 @@
 
 Local service that watches a folder for PDFs and converts each one into a
 reflowable, reader-friendly **EPUB3**. No network service, no uploads: the
-conversion runs on your own CPU/GPU with docling, and an epubcheck gate
-guarantees the output opens in any EPUB reader.
+conversion runs on your own CPU/GPU with docling, and every book is checked
+with [EPUBCheck](https://github.com/w3c/epubcheck) before it reaches the
+library folder.
+
+The gate validates; it does not promise. A passing report means EPUBCheck
+found no errors — the checks a reader actually makes (fonts, reflow, image
+support) are broader than what EPUBCheck can see.
 
 ## Quick start (docker compose)
 
@@ -21,7 +26,26 @@ takes ~10–30 on CPU) you get in `pdf2epub/library/`:
 - `<slug>-<digest>.report.md` / `.report.json` — the conversion report
 
 Failures land in `pdf2epub/quarantine/` with the same report pair, so a bad
-PDF never blocks the queue. Models are cached in the `pdf2epub-models` volume.
+PDF never blocks the queue. The drop in `inbox/` stays there — quarantine
+holds a copy, so nothing is lost either way. Models are cached in the
+`pdf2epub-models` volume.
+
+EPUBCheck ships inside the image: `docker compose build` downloads it, installs
+it in the `pdf2epub` user's home, and fails the build if `java -jar
+/opt/epubcheck/epubcheck.jar --version` does not answer. So on a normal image
+the gate always runs. Only your own edits to the image, or
+`PDF2EPUB_GATE_ENABLED=false`, can stop it, and the report then says so instead
+of looking clean: `Gate: unavailable (<reason>)` when the jar cannot run, `Gate:
+skipped` when you switched the gate off. Publishing continues in both cases —
+the book arrives unvalidated, with the reason in its report.
+
+Two housekeeping notes:
+
+- `pdf2epub/work/` accumulates one scratch directory per conversion (images,
+  OCR output, the assembly tree). It is never pruned automatically — delete
+  anything in it freely once the report for that book exists.
+- The service runs in the foreground, so one-shot commands work alongside it:
+  `docker compose exec pdf2epub pdf2epub convert some.pdf`.
 
 ## How conversion works
 
@@ -42,9 +66,12 @@ route and skip classification when you already know what the book is.
 
 - **Classification** — detected language, text coverage, chosen route.
 - **Attempts** — every extraction attempt, its route, duration, and outcome.
-- **Gate** — epubcheck `errors` (must be 0 to publish) and `warnings`.
+- **Gate** — epubcheck `errors` (any error quarantines the book) and `warnings`;
+  `status` is `ok`, `failed`, `unavailable` (jar could not run — see `reason`) or
+  `skipped` (gate disabled).
 - **Outcome** — `published` path or `quarantine` path plus `error`, and total
-  wall time. `"gate": {"ok": true, "errors": 0}` in the JSON is the pass mark.
+  wall time. `"gate": {"status": "ok", "ok": true, "errors": 0}` in the JSON is
+  the pass mark.
 
 ## Host development
 

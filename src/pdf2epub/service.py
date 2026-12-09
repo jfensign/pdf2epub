@@ -227,6 +227,10 @@ def _error_summary(result: ConvertResult) -> str:
     find on disk — are the fallback.
     """
     if result.error:
+        if result.quarantine is not None:
+            # Both halves matter: why it failed and where the copy landed, so the
+            # queue row alone is enough to go look at the file.
+            return f"{result.error} (quarantined as {result.quarantine.name})"
         return result.error
     if result.quarantine is not None:
         return f"quarantined as {result.quarantine.name}"

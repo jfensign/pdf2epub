@@ -7,7 +7,9 @@ mutually exclusive with ``--skip-text``/``--redo-ocr``), an integer
 ``--oversample``, repeated ``-l`` language flags (``--tesseract-language``
 with multiple values is rejected), and ``--optimize 1`` (levels 2-3 need
 the ``pngquant`` binary, which is not installed here). ``--clean`` is
-dropped for the same reason (needs ``unpaper``).
+included only when the ``unpaper`` binary is present, because ocrmypdf
+shells out to it — the container image installs unpaper, a bare host need
+not have it (see :func:`ocrmypdf_flags`).
 
 Every failure is loud: a missing ``ocrmypdf`` binary, a timeout, a non-zero
 exit, or an output file that is missing or empty after an exit-0 run all
@@ -22,13 +24,16 @@ default ``("eng", "chi_sim")``, overridable per call and via
 
 from __future__ import annotations
 
+import shutil
 import subprocess
+from collections.abc import Iterable
 from pathlib import Path
 from typing import NamedTuple
 
 from pdf2epub.config import Config
 
 OCRMYPDF_PROG = "ocrmypdf"
+UNPAPER_PROG = "unpaper"
 JPEG_QUALITY = 60
 # Levels 2-3 require pngquant (absent, no sudo); level 1 verified to run.
 OPTIMIZE_LEVEL = 1
@@ -70,6 +75,43 @@ def _lang_tokens(langs: tuple[str, ...]) -> list[str]:
     return tokens
 
 
+def ocrmypdf_flags(
+    oversample_arg: str,
+    langs: Iterable[str],
+    *,
+    clean: bool | None = None,
+) -> list[str]:
+    """Build the ocrmypdf flag list, in argv order, without the input/output paths.
+
+    ``--clean`` asks ocrmypdf to run ``unpaper`` first, so it is included only when
+    that binary is on PATH: the container installs it, a bare host might not, and
+    passing it without unpaper makes ocrmypdf fail. Pass ``clean=True`` or
+    ``clean=False`` to override the probe (the tests pin both branches).
+    """
+    include_clean = shutil.which(UNPAPER_PROG) is not None if clean is None else clean
+    flags = [
+        "--output-type",
+        "pdf",
+        "--force-ocr",
+        "--oversample",
+        oversample_arg,
+        "--deskew",
+    ]
+    if include_clean:
+        flags.append("--clean")
+    flags += [
+        "--jpeg-quality",
+        str(JPEG_QUALITY),
+        "--optimize",
+        str(OPTIMIZE_LEVEL),
+        "-j",
+        "1",
+    ]
+    for lang in langs:
+        flags += ["-l", lang]
+    return flags
+
+
 def prepass(
     src: Path,
     cfg: Config,
@@ -92,22 +134,10 @@ def prepass(
 
     cmd = [
         OCRMYPDF_PROG,
-        "--output-type",
-        "pdf",
-        "--force-ocr",
-        "--oversample",
-        oversample_arg,
-        "--deskew",
-        "--jpeg-quality",
-        str(JPEG_QUALITY),
-        "--optimize",
-        str(OPTIMIZE_LEVEL),
-        "-j",
-        "1",
+        *ocrmypdf_flags(oversample_arg, _lang_tokens(effective_langs)),
+        str(src),
+        str(dst),
     ]
-    for lang in _lang_tokens(effective_langs):
-        cmd += ["-l", lang]
-    cmd += [str(src), str(dst)]
 
     workdir.mkdir(parents=True, exist_ok=True)
     try:

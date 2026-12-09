@@ -7,7 +7,8 @@
 #   3. Installs the package editable with [dev,extract] extras (docling, pytest, ruff).
 #   4. Prints (does NOT run) the apt-get line for the system tools the
 #      integration route needs (tesseract, pandoc, java for EPUBCheck, etc.).
-#   5. Downloads EPUBCheck 5.1.0 into tools/ (epubcheck.jar only) if missing.
+#   5. Downloads EPUBCheck 5.1.0 into tools/ (epubcheck.jar plus its lib/ tree)
+#      if missing, then smoke-checks the bundle with java.
 #   6. Creates the bind-mount directories and the eval-corpus directory.
 #
 # Usage: ./scripts/dev-setup.sh
@@ -38,18 +39,41 @@ pip install --quiet -e ".[dev,extract]"
 echo "==> [4/6] System packages (NOT installed automatically — run this manually):"
 echo "    sudo apt-get install -y tesseract-ocr tesseract-ocr-chi-sim pandoc openjdk-21-jre-headless ghostscript unpaper"
 
-echo "==> [5/6] EPUBCheck ${EPUBCHECK_VERSION} -> tools/epubcheck.jar"
+echo "==> [5/6] EPUBCheck ${EPUBCHECK_VERSION} -> tools/epubcheck.jar + tools/lib/*.jar"
 mkdir -p tools
 if [ ! -f tools/epubcheck.jar ]; then
+    # The jar's MANIFEST Class-Path lists its sibling lib/*.jar, so unpacking the
+    # jar alone yields a gate that dies on "Could not find ... jar required for
+    # class path". Unpack the jar AND lib/, keeping lib/ next to the jar.
     tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"' EXIT
-    curl -fsSL -o "$tmp/epubcheck.zip" "$EPUBCHECK_URL"
-    unzip -o -j "$tmp/epubcheck.zip" "epubcheck-${EPUBCHECK_VERSION}/epubcheck.jar" -d tools/
+    if curl -fsSL -o "$tmp/epubcheck.zip" "$EPUBCHECK_URL" \
+        && unzip -o "$tmp/epubcheck.zip" \
+             "epubcheck-${EPUBCHECK_VERSION}/epubcheck.jar" \
+             "epubcheck-${EPUBCHECK_VERSION}/lib/*" \
+             -d "$tmp/unpack"; then
+        mv "$tmp/unpack/epubcheck-${EPUBCHECK_VERSION}/epubcheck.jar" tools/epubcheck.jar
+        mkdir -p tools/lib
+        cp "$tmp/unpack/epubcheck-${EPUBCHECK_VERSION}"/lib/*.jar tools/lib/
+        echo "    installed tools/epubcheck.jar + tools/lib/*.jar"
+    else
+        echo "    warn: EPUBCheck download/extract failed; the gate will report 'unavailable'"
+    fi
     rm -rf "$tmp"
-    trap - EXIT
-    echo "    installed tools/epubcheck.jar"
 else
     echo "    already present, skipping"
+fi
+
+# Smoke-check what actually landed: --version only succeeds when lib/ sits next
+# to the jar, so this catches a half-installed bundle instead of shipping it.
+if command -v java >/dev/null 2>&1; then
+    if ver="$(java -jar tools/epubcheck.jar --version 2>&1)"; then
+        echo "    smoke check ok: $(printf '%s\n' "$ver" | head -1)"
+    else
+        echo "    warn: EPUBCheck smoke check failed; the gate will report 'unavailable':"
+        printf '%s\n' "$ver" | head -3 | sed 's/^/      /'
+    fi
+else
+    echo "    warn: java not on PATH; cannot smoke-check EPUBCheck"
 fi
 
 echo "==> [6/6] Bind-mount directories"

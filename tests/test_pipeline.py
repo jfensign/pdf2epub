@@ -1,5 +1,7 @@
 """Tests for the conversion pipeline (Task 13, spec §7.3, §7.4, §7.7)."""
 
+import json
+import zipfile
 from dataclasses import replace
 from pathlib import Path
 
@@ -10,7 +12,7 @@ from pdf2epub.extract import Intermediate, WorkerTimeout
 from pdf2epub.models import DocProfile, Lang, Route
 from pdf2epub.ocr_prepass import PrepassResult
 from pdf2epub.pipeline import convert_file, escalation, publish_name
-from pdf2epub.validate import GateResult
+from pdf2epub.validate import GateResult, GateUnavailable
 
 
 @pytest.fixture
@@ -229,3 +231,183 @@ def test_scan_meta_uses_original_source(tmp_cfg, make_text_pdf, monkeypatch):
     assert res.ok
     assert seen and all(p == src for p in seen), f"metadata used {seen}, not {src}"
     assert all(p.name != "ocr.pdf" for p in seen)
+
+
+# --- final-review round: gate status, warnings, scratch hygiene, atomic publish
+
+
+def _report_json(res) -> dict:
+    """Parse the JSON sidecar of a finished job."""
+    js = [p for p in res.reports if p.suffix == ".json"]
+    assert js, f"no JSON report among {res.reports}"
+    return json.loads(js[0].read_text())
+
+
+def _report_md(res) -> str:
+    """Read the markdown sidecar of a finished job."""
+    md = [p for p in res.reports if p.suffix == ".md"]
+    assert md, f"no markdown report among {res.reports}"
+    return md[0].read_text()
+
+
+def test_gate_unavailable_publishes_but_says_so(tmp_cfg, make_text_pdf, monkeypatch):
+    """I1: a missing gate never blocks publication, but it is named in the report.
+
+    A book that shipped unvalidated has to be tellable from one that passed, or a
+    broken EPUBCheck bundle reads as a clean library forever.
+    """
+    src = tmp_cfg.inbox / "nogate.pdf"
+    make_text_pdf(src, pages=2)
+    monkeypatch.setattr(pipeline, "run_worker", lambda *a, **k: stub_intermediate(a[-1]))
+    reason = "EPUBCheck jar not found: /nope/epubcheck.jar"
+
+    def no_gate(epub, jar):
+        raise GateUnavailable(reason)
+
+    monkeypatch.setattr(pipeline, "epubcheck", no_gate)
+    res = convert_file(src, tmp_cfg)
+    assert res.ok and res.epub is not None  # policy: publish anyway
+    gate = _report_json(res)["gate"]
+    assert gate["status"] == "unavailable" and gate["reason"] == reason
+    assert gate["ok"] is None and gate["errors"] is None
+    assert f"Gate: unavailable ({reason})" in _report_md(res)
+
+
+def test_gate_pass_and_failure_are_told_apart_in_the_json(tmp_cfg, make_text_pdf, monkeypatch):
+    """``status`` is the machine-readable verdict a consumer should read."""
+    src = tmp_cfg.inbox / "gate.pdf"
+    make_text_pdf(src, pages=2)
+    monkeypatch.setattr(pipeline, "run_worker", lambda *a, **k: stub_intermediate(a[-1]))
+    monkeypatch.setattr(
+        pipeline, "epubcheck", lambda epub, jar: GateResult(True, 0, 0, "all good")
+    )
+    res = convert_file(src, tmp_cfg)
+    assert res.ok
+    gate = _report_json(res)["gate"]
+    assert gate["status"] == "ok" and gate["ok"] is True
+
+
+def test_publish_leaves_no_temporary_file(tmp_cfg, make_text_pdf, monkeypatch):
+    """The EPUB is renamed into place, so the library never holds a half file."""
+    src = tmp_cfg.inbox / "atomic.pdf"
+    make_text_pdf(src, pages=2)
+    monkeypatch.setattr(pipeline, "run_worker", lambda *a, **k: stub_intermediate(a[-1]))
+    stub_happy_path(monkeypatch)
+    res = convert_file(src, tmp_cfg)
+    assert res.ok and res.epub is not None
+    assert not list(tmp_cfg.library.glob("*.epub.tmp"))
+    # epub + report.md + report.json and nothing else, from this job alone
+    assert sorted(p.name for p in tmp_cfg.library.iterdir()) == sorted(
+        [res.epub.name, f"{res.epub.stem}.report.md", f"{res.epub.stem}.report.json"]
+    )
+    assert res.epub.stat().st_size > 0
+
+
+def test_stale_scratch_is_cleared_before_the_build(
+    tmp_cfg, make_text_pdf, monkeypatch, png_factory
+):
+    """N6: re-dropping a different PDF under the same name used to inherit images.
+
+    ``workdir_for`` keys on the inbox *path*, and both the extraction worker and
+    ``package._stage_images`` keep files that already exist, so the previous
+    book's ``build1/images`` could ship as this book's cover.
+    """
+    src = tmp_cfg.inbox / "book.pdf"
+    make_text_pdf(src, pages=2)
+    workdir = pipeline.workdir_for(src, tmp_cfg)
+    stale_image = workdir / "build1" / "images" / "stale-cover.png"
+    png_factory(stale_image, 60, 60)
+    stale_html = workdir / "extract1" / "stale.html"
+    stale_html.parent.mkdir(parents=True, exist_ok=True)
+    stale_html.write_text("<html>previous book</html>", encoding="utf-8")
+    monkeypatch.setattr(pipeline, "run_worker", lambda *a, **k: stub_intermediate(a[-1]))
+    stub_happy_path(monkeypatch)
+    res = convert_file(src, tmp_cfg)
+    assert res.ok and res.epub is not None
+    assert not stale_image.exists() and not stale_html.exists()
+    with zipfile.ZipFile(res.epub) as archive:
+        assert not [n for n in archive.namelist() if "stale-cover" in n]
+
+
+def test_worker_warnings_reach_the_report(tmp_cfg, make_text_pdf, monkeypatch):
+    """I4: an extraction that complains is recorded in the report, not only logged."""
+    src = tmp_cfg.inbox / "whiny.pdf"
+    make_text_pdf(src, pages=2)
+
+    def chatty(pdf, route, force_ocr, cfg, workdir):
+        inter = stub_intermediate(workdir)
+        inter.meta = {
+            "pages": 2,
+            "chars": 2000,
+            "warnings": ["docling PARTIAL_SUCCESS", "model download retried"],
+        }
+        return inter
+
+    monkeypatch.setattr(pipeline, "run_worker", chatty)
+    stub_happy_path(monkeypatch)
+    res = convert_file(src, tmp_cfg)
+    assert res.ok
+    assert _report_json(res)["attempts"][0]["warnings"] == [
+        "docling PARTIAL_SUCCESS",
+        "model download retried",
+    ]
+    assert "Warnings: docling PARTIAL_SUCCESS" in _report_md(res)
+
+
+def test_worker_warnings_normalizes_both_shapes():
+    """The worker complains as a stderr string or a list; both flatten to lines."""
+    assert pipeline._worker_warnings({}) == ()
+    assert pipeline._worker_warnings({"warnings": "one\ntwo\n"}) == ("one", "two")
+    assert pipeline._worker_warnings({"warnings": ["a", "  "]}) == ("a",)
+
+
+def test_unexpected_exception_quarantines_instead_of_raising(
+    tmp_cfg, make_text_pdf, monkeypatch
+):
+    """N7: "never raises for a bad input" has to cover bugs, not only known errors."""
+    src = tmp_cfg.inbox / "weird.pdf"
+    make_text_pdf(src, pages=2)
+    monkeypatch.setattr(pipeline, "run_worker", lambda *a, **k: stub_intermediate(a[-1]))
+
+    def explode(html, out_dir, cfg, *args, **kwargs):
+        raise KeyError("chapters")  # a bug, not a ConversionError
+
+    monkeypatch.setattr(pipeline, "split_chapters", explode)
+    res = convert_file(src, tmp_cfg)  # must not raise
+    assert not res.ok and res.epub is None
+    assert (tmp_cfg.quarantine / "weird.pdf").exists()
+    assert res.error is not None
+    assert res.error.startswith("KeyError:")
+    assert any("KeyError" in p.read_text() for p in res.reports)
+
+
+def test_reject_keeps_both_copies_when_sizes_match(tmp_cfg):
+    """N5: same size, different bytes used to overwrite the older quarantined copy."""
+    first, second = b"not a pdf, book A", b"not a pdf, book B"
+    assert len(first) == len(second) and first != second
+    kept = tmp_cfg.quarantine / "dup.pdf"
+    kept.write_bytes(first)
+    src = tmp_cfg.inbox / "dup.pdf"
+    src.write_bytes(second)
+    res = convert_file(src, tmp_cfg)
+    assert not res.ok
+    assert kept.read_bytes() == first  # the earlier reject survives untouched
+    assert res.quarantine is not None
+    assert res.quarantine != kept and res.quarantine.read_bytes() == second
+    assert res.quarantine.name.startswith("dup-")
+    assert any(res.quarantine.stem in p.stem for p in res.reports)  # matching sidecar
+
+
+def test_reject_of_identical_bytes_reuses_the_name(tmp_cfg):
+    """Re-dropping the same bad file is a re-reject, not a second copy on disk."""
+    same = b"not a pdf at all"
+    (tmp_cfg.quarantine / "same.pdf").write_bytes(same)
+    src = tmp_cfg.inbox / "same.pdf"
+    src.write_bytes(same)
+    res = convert_file(src, tmp_cfg)
+    assert res.quarantine is not None and res.quarantine.name == "same.pdf"
+    assert sorted(p.name for p in tmp_cfg.quarantine.glob("same*")) == [
+        "same.pdf",
+        "same.report.json",
+        "same.report.md",
+    ]

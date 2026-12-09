@@ -1,0 +1,21 @@
+# The build COPYs only pyproject.toml, reader.css and src/ — everything else
+# here is host scratch that must never enter the build context (~6 GB of venv).
+.venv/
+work/
+inbox/
+library/
+quarantine/
+tools/
+tests/
+.superpowers/
+.pytest_cache/
+.ruff_cache/
+docs/
+*.epub
+report.md
+__pycache__/
+*.pyc
+.git/
+Dockerfile
+scripts/
+README.md

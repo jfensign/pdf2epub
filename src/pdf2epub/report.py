@@ -16,9 +16,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from pdf2epub.models import DocProfile, Route
-from pdf2epub.validate import GateResult
 
-__all__ = ["Attempt", "ReportData", "write_report"]
+__all__ = ["Attempt", "GateReport", "ReportData", "write_report"]
+
+GATE_OK = "ok"
+GATE_FAILED = "failed"
+GATE_UNAVAILABLE = "unavailable"
+GATE_SKIPPED = "skipped"
 
 
 @dataclass
@@ -32,6 +36,30 @@ class Attempt:
     duration_s: float
     chars_per_page: float | None
     error: str | None = None
+    # The worker's complaints (docling ``PARTIAL_SUCCESS``, model-download trouble):
+    # exit code 0 is not the same as a clean run, so they ride along to the report.
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass
+class GateReport:
+    """The validation gate as the report records it.
+
+    ``status`` is the honest field, because the absence of a verdict matters:
+
+    * ``"ok"`` / ``"failed"`` — EPUBCheck ran; the counts below are its output.
+    * ``"unavailable"`` — the gate could not run (``reason`` says why), so the
+      book was published unvalidated. Publishing anyway is policy (never block),
+      but a reader of the report must be able to tell that from a pass.
+    * ``"skipped"`` — no attempt ever reached the gate (e.g. an unreadable file).
+    """
+
+    status: str = GATE_SKIPPED
+    ok: bool | None = None
+    errors: int | None = None
+    warnings: int | None = None
+    output: str | None = None
+    reason: str | None = None
 
 
 @dataclass
@@ -40,7 +68,7 @@ class ReportData:
 
     profile: DocProfile | None
     attempts: list[Attempt] = field(default_factory=list)
-    gate: GateResult | None = None
+    gate: GateReport | None = None
     published: Path | None = None
     quarantine: Path | None = None
     error: str | None = None
@@ -81,13 +109,18 @@ def _attempt_lines(data: ReportData) -> list[str]:
             f"oversample={_fmt(a.oversample)} {a.duration_s:.1f}s "
             f"chars/page={chars} -> {outcome}"
         )
+        for warning in a.warnings:
+            lines.append(f"   Warnings: {warning}")
     return lines
 
 
 def _gate_lines(data: ReportData) -> list[str]:
-    if data.gate is None:
+    gate = data.gate
+    if gate is None or gate.status == GATE_SKIPPED:
         return ["Gate: skipped"]
-    return [f"Gate: {data.gate.errors} errors / {data.gate.warnings} warnings"]
+    if gate.status == GATE_UNAVAILABLE:
+        return [f"Gate: unavailable ({gate.reason or 'reason unknown'})"]
+    return [f"Gate: {gate.errors} errors / {gate.warnings} warnings"]
 
 
 def _outcome_lines(data: ReportData) -> list[str]:
@@ -122,6 +155,9 @@ def write_report(out_dir: Path, stem: str, data: ReportData) -> tuple[Path, Path
     md_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 
     payload = dataclasses.asdict(data)
+    # ``gate`` is always the GateReport dict, so consumers get a ``status`` on
+    # every job instead of having to infer "no gate" from a null field.
+    payload["gate"] = dataclasses.asdict(data.gate or GateReport())
     json_path = out_dir / f"{stem}.report.json"
     json_path.write_text(json.dumps(payload, indent=2, default=str) + "\n", encoding="utf-8")
     return md_path, json_path
