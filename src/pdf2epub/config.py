@@ -36,7 +36,7 @@ class Config:
     image_jpeg_quality: int = 88
     keep_below_kb: int = 100
     chapter_split_kb: int = 120
-    device: str = "cuda"
+    device: str = "auto"
     epubcheck_jar: Path = _ROOT / "tools" / "epubcheck.jar"
     css: Path = _ROOT / "reader.css"
     force_route: Route | None = None
@@ -75,7 +75,7 @@ class Config:
             image_jpeg_quality=int(env.get("PDF2EPUB_JPEG_QUALITY", 88)),
             keep_below_kb=int(env.get("PDF2EPUB_KEEP_BELOW_KB", 100)),
             chapter_split_kb=int(env.get("PDF2EPUB_CHAPTER_SPLIT_KB", 120)),
-            device=env.get("PDF2EPUB_DEVICE", "cuda"),
+            device=env.get("PDF2EPUB_DEVICE", "auto"),
             epubcheck_jar=Path(env.get("EPUBCHECK_JAR", _ROOT / "tools" / "epubcheck.jar")),
             css=Path(env.get("PDF2EPUB_CSS", _ROOT / "reader.css")),
             force_route=force_route,

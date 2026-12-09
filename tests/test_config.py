@@ -13,6 +13,8 @@ def test_defaults(tmp_path, monkeypatch):
     assert cfg.keep_below_kb == 100
     assert cfg.ocr_languages == ("eng", "chi_sim")
     assert cfg.force_route is None
+    # A container without a GPU must still boot: "auto" defers to resolve_device.
+    assert cfg.device == "auto"
 
 
 def test_env_overrides(tmp_path):
@@ -22,9 +24,11 @@ def test_env_overrides(tmp_path):
         "EPUBCHECK_JAR": "/opt/epubcheck.jar", "PDF2EPUB_CSS": "/opt/r.css",
         "PDF2EPUB_OCR_LANGS": "deu,eng", "PDF2EPUB_FORCE_ROUTE": "layout",
         "PDF2EPUB_JOB_TIMEOUT": "60", "PDF2EPUB_KEEP_BELOW_KB": "42",
+        "PDF2EPUB_DEVICE": "cuda",
     })
     assert cfg.inbox == Path("/in")
     assert cfg.ocr_languages == ("deu", "eng")
     assert cfg.keep_below_kb == 42
     assert cfg.force_route is Route.LAYOUT
     assert cfg.job_timeout_seconds == 60
+    assert cfg.device == "cuda"
