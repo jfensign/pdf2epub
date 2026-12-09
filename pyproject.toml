@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdf2epub"
+version = "0.1.0"
+description = "Local PDF to reflowable EPUB3 conversion service"
+requires-python = ">=3.12"
+dependencies = [
+    "pypdf",
+    "pdfplumber",
+    "beautifulsoup4",
+    "lxml",
+    "pillow",
+    "watchdog",
+    "ocrmypdf",
+]
+
+[project.optional-dependencies]
+extract = ["docling"]
+dev = ["pytest", "ruff"]
+
+[project.scripts]
+pdf2epub = "pdf2epub.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pyright]
+include = ["src", "tests"]
+extraPaths = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "integration: requires docling, tesseract, or ocrmypdf (not run on host CI without GPU tools)",
+]

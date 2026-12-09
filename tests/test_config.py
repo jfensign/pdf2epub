@@ -1,0 +1,28 @@
+from pathlib import Path
+
+from pdf2epub.config import Config
+from pdf2epub.models import Route
+
+
+def test_defaults(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PDF2EPUB_INBOX", raising=False)
+    cfg = Config.from_env({})
+    assert cfg.settle_seconds == 5.0
+    assert cfg.max_attempts == 2
+    assert cfg.ocr_languages == ("eng", "chi_sim")
+    assert cfg.force_route is None
+
+
+def test_env_overrides(tmp_path):
+    cfg = Config.from_env({
+        "PDF2EPUB_INBOX": "/in", "PDF2EPUB_LIBRARY": "/lib",
+        "PDF2EPUB_QUARANTINE": "/q", "PDF2EPUB_WORK": "/w",
+        "EPUBCHECK_JAR": "/opt/epubcheck.jar", "PDF2EPUB_CSS": "/opt/r.css",
+        "PDF2EPUB_OCR_LANGS": "deu,eng", "PDF2EPUB_FORCE_ROUTE": "layout",
+        "PDF2EPUB_JOB_TIMEOUT": "60",
+    })
+    assert cfg.inbox == Path("/in")
+    assert cfg.ocr_languages == ("deu", "eng")
+    assert cfg.force_route is Route.LAYOUT
+    assert cfg.job_timeout_seconds == 60
