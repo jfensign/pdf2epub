@@ -1,14 +1,15 @@
 """HTML post-processing: repair PDF extraction artifacts (spec §7.4).
 
 BeautifulSoup-based pipeline. Task 4 implements the first stage — line-wrap
-join, intra-word hyphenation, and CJK whitespace. Later tasks append stages
-(running furniture, heading mapping, chapter splitting, images) inside
-:func:`repair_document`.
+join, intra-word hyphenation, and CJK whitespace — and Task 5 the second,
+running furniture removal. Later tasks append stages (heading mapping, chapter
+splitting, images) inside :func:`repair_document`.
 """
 
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass
 
 from bs4 import BeautifulSoup, Doctype, FeatureNotFound, NavigableString, Tag
@@ -28,6 +29,31 @@ SENTENCE_FINAL = ".!?;:—\"'»”’"
 WRAP_MAX_CHARS = 60
 
 _BLOCKISH = {"img", "h1", "h2", "h3", "h4", "h5", "h6"}
+
+# --- running furniture (spec §7.4) ------------------------------------------
+
+# A repeated candidate is furniture when its normalised text is a candidate on
+# at least this share of the pages that have candidates at all.
+FURNITURE_RATIO = 0.6
+
+# Neither rule fires below this many candidate-bearing pages: short documents
+# cannot tell a running header from a genuine refrain.
+FURNITURE_MIN_PAGES = 3
+
+# Ceiling for the repeated-text rule, measured on the whitespace-collapsed
+# visible text so a footer split over two PDF lines is not disqualified by the
+# newline it carries. The page-number rule needs no ceiling: its pattern is
+# short by construction.
+FURNITURE_MAX_CHARS = 80
+
+# Bare page numbers: digits, roman numerals, and the punctuation that frames
+# them (``- 12 -``, ``iii``, ``12 / 340``). Letters outside ``IVXLCDM``, such as
+# the "p" of ``p. 4``, deliberately do not match.
+_PAGE_NUMBER = re.compile(r"^\s*[\dIVXLCDMivxlcdm\s\-–—/.]+\s*$")
+
+# ``2024`` and ``2025`` are the same running header, so digits normalise away
+# before candidates are compared.
+_DIGIT = re.compile(r"\d")
 
 # Comment/Doctype/PI subclasses are yielded by ``find_all(string=True)`` but are
 # not visible text, so the node walks below skip them.
@@ -49,6 +75,16 @@ class PostStats:
     cjk_spaces: int = 0
 
 
+@dataclass
+class _Candidate:
+    """One first/last page block under consideration as furniture."""
+
+    element: Tag
+    key: str  # normalised identity: whitespace collapsed, digits -> ``#``
+    text: str  # whitespace-collapsed visible text, for the length ceiling
+    is_page_number: bool  # matches ``_PAGE_NUMBER`` on the un-normalised text
+
+
 def repair_document(html: str, lang: Lang, cfg: Config) -> tuple[str, PostStats]:
     """Repair an HTML fragment, returning the fragment and stage counters.
 
@@ -58,14 +94,91 @@ def repair_document(html: str, lang: Lang, cfg: Config) -> tuple[str, PostStats]
     input fragment is returned unchanged.
     """
     soup = _parse(html)
-    stats = _join_wrapped_lines(soup, lang)
+    stats = PostStats()
+    # Furniture removal runs first on purpose: the join stage merges a short
+    # repeated header into the body paragraph that follows it, which destroys
+    # the page-candidate signal this stage depends on.
+    _strip_repeated_furniture(soup, stats)
+    _join_wrapped_lines(soup, lang, stats)
     # Extension points for later stages, run in order:
-    #   stats.furniture_removed = _remove_furniture(soup, stats)   # Task 5
     #   stats.headings_mapped = _map_headings(soup, lang, stats)   # Task 6
     #   stats.chapters_split = _split_chapters(soup, cfg, stats)   # Task 6
     body = soup.body
     fragment = "".join(str(child) for child in body.contents) if body else str(soup)
     return fragment, stats
+
+
+def _strip_repeated_furniture(soup: BeautifulSoup, stats: PostStats) -> None:
+    """Stage 2: drop running headers, footers, and page numbers.
+
+    A *candidate* is the first or last block child of an element carrying
+    Docling's ``data-page`` marker (see :func:`_page_candidates`). A candidate
+    is removed when its normalised text — whitespace collapsed, every digit
+    replaced by ``#`` — is also a candidate on :data:`FURNITURE_RATIO` of the
+    candidate-bearing pages and it is short enough, or when it is a bare page
+    number seen on at least :data:`FURNITURE_MIN_PAGES` pages. Candidates
+    holding an ``<img>`` are never removed: a repeated logo or rule image is
+    content that the reader still needs, not furniture.
+    """
+    pages = [
+        candidates
+        for candidates in (_page_candidates(page) for page in _page_elements(soup))
+        if candidates
+    ]
+    if len(pages) < FURNITURE_MIN_PAGES:
+        return
+    # Identity is counted once per page: a document that repeats a header twice
+    # on the same page still has one header-bearing page.
+    key_pages: Counter[str] = Counter()
+    number_pages = 0
+    for candidates in pages:
+        key_pages.update({candidate.key for candidate in candidates})
+        if any(candidate.is_page_number for candidate in candidates):
+            number_pages += 1
+    total = len(pages)
+    for candidates in pages:
+        for candidate in candidates:
+            if _is_furniture(candidate, total, key_pages, number_pages):
+                candidate.element.decompose()
+                stats.furniture_removed += 1
+
+
+def _page_elements(soup: BeautifulSoup) -> list[Tag]:
+    """Every element carrying a ``data-page`` attribute, in document order."""
+    return soup.find_all(attrs={"data-page": True})
+
+
+def _page_candidates(page: Tag) -> list[_Candidate]:
+    """Return the first and last block children of ``page`` as candidates.
+
+    Children are taken as-is — a container child is a candidate in full, the
+    stage never descends into it. A page with a single block child yields no
+    candidates: that block is the page's content, and removing it would delete
+    the page.
+    """
+    blocks = [child for child in page.contents if isinstance(child, Tag)]
+    if len(blocks) < 2:
+        return []
+    candidates = []
+    for block in (blocks[0], blocks[-1]):
+        text = " ".join(block.get_text().split())
+        key = _DIGIT.sub("#", text)
+        if not key:
+            continue  # markup-only block (comment, empty tag): nothing to match
+        candidates.append(_Candidate(block, key, text, bool(_PAGE_NUMBER.match(text))))
+    return candidates
+
+
+def _is_furniture(
+    candidate: _Candidate, total: int, key_pages: Counter[str], number_pages: int
+) -> bool:
+    """Decide one candidate against the repeated-text and page-number rules."""
+    if candidate.element.find("img") is not None:
+        return False
+    repeated = key_pages[candidate.key] * 10 >= total * 6
+    if repeated and len(candidate.text) <= FURNITURE_MAX_CHARS:
+        return True
+    return candidate.is_page_number and number_pages >= FURNITURE_MIN_PAGES
 
 
 def _parse(html: str) -> BeautifulSoup:
@@ -76,13 +189,17 @@ def _parse(html: str) -> BeautifulSoup:
         return BeautifulSoup(html, "html.parser")
 
 
-def _join_wrapped_lines(soup: BeautifulSoup, lang: Lang) -> PostStats:
+def _join_wrapped_lines(
+    soup: BeautifulSoup, lang: Lang, stats: PostStats | None = None
+) -> PostStats:
     """Stage 1: merge paragraphs split by PDF line wraps and fix CJK spacing.
 
     CJK whitespace is stripped regardless of ``lang`` (it only ever removes
     spaces sitting between two ideographs); ``lang`` picks the join separator.
+    ``stats`` lets callers accumulate counters across stages; a fresh one is
+    created when it is omitted.
     """
-    stats = PostStats()
+    stats = stats if stats is not None else PostStats()
     for paragraph in soup.find_all("p"):
         stats.cjk_spaces += _strip_cjk_spaces(paragraph)
     for parent in [soup, *soup.find_all(True)]:
