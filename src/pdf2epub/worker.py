@@ -120,6 +120,16 @@ def write_images(document, images_dir: Path) -> int:
     return written
 
 
+def _convert(converter_cls, input_format, pdf_format_option, opts, pdf: Path):
+    """Run docling once. Kept tiny so the OOM retry above reads clearly."""
+    return converter_cls(
+        # docling 2.157 names this argument ``format_options`` (it was
+        # ``format_to_options`` in the version this module was first written
+        # against, which is what the integration test used to fail on).
+        format_options={input_format.PDF: pdf_format_option(pipeline_options=opts)}
+    ).convert(str(pdf))
+
+
 def export_document(document, images_dir: Path) -> str:
     """Serialize the document to HTML with pictures written into ``images_dir``."""
     from docling_core.types.doc.base import (  # pyright: ignore[reportMissingImports]
@@ -159,13 +169,14 @@ def run_extraction(
     images_dir.mkdir(parents=True, exist_ok=True)
 
     opts = pipeline_options(route, force_ocr, device)
-    converter = DocumentConverter(
-        # docling 2.157 names this argument ``format_options`` (it was
-        # ``format_to_options`` in the version this module was first written
-        # against, which is what the integration test used to fail on).
-        format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=opts)}
-    )
-    result = converter.convert(str(pdf))
+    try:
+        result = _convert(DocumentConverter, InputFormat, PdfFormatOption, opts, pdf)
+    except Exception as exc:  # noqa: BLE001 — narrow only for the OOM signature
+        if device != "cuda" or "out of memory" not in str(exc).lower():
+            raise
+        log.warning("CUDA out of memory for %s; retrying on CPU", pdf)
+        opts = pipeline_options(route, force_ocr, "cpu")
+        result = _convert(DocumentConverter, InputFormat, PdfFormatOption, opts, pdf)
     document = _checked_document(result, pdf)
 
     html_text = export_document(document, images_dir)
