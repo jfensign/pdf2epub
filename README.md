@@ -31,7 +31,7 @@ holds a copy, so nothing is lost either way. Models are cached in the
 `pdf2epub-models` volume.
 
 EPUBCheck ships inside the image: `docker compose build` downloads it, installs
-it under `/opt/epubcheck` (owned by the `pdf2epub` user), and fails the build if `java -jar
+it under `/opt/epubcheck` (root-owned, mode 755 — the gate only reads it), and fails the build if `java -jar
 /opt/epubcheck/epubcheck.jar --version` does not answer. So on a normal image
 the gate always runs. Only your own edits to the image, or
 `PDF2EPUB_GATE_ENABLED=false`, can stop it, and the report then says so instead
