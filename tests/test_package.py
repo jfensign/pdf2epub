@@ -123,10 +123,12 @@ def test_build_epub_embeds_images_and_cover(tmp_path, png_factory):
 
     z = zipfile.ZipFile(out)
     media = [n for n in z.namelist() if n.lower().endswith((".jpg", ".jpeg", ".png"))]
-    assert any(n.endswith("plate-01.jpg") for n in media), z.namelist()
+    # pandoc ≥ 3.7 renames embedded media to "fileN.jpg", so assert that the
+    # images are embedded, not that the source filenames survived.
+    assert media, z.namelist()
     opf = _opf(z)
     assert "<dc:creator" in opf and "Ann" in opf
-    assert 'name="cover"' in opf  # pandoc's cover meta declaration
+    assert 'properties="cover-image"' in opf  # manifest entry pandoc ≥ 3.1 uses for the cover
 
 
 @requires_pandoc

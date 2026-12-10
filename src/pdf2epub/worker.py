@@ -41,7 +41,11 @@ def resolve_device(requested: str | None) -> str:
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
-def pipeline_options(route: Route, force_ocr: bool, device: str):
+def pipeline_options(
+    route: Route,
+    force_ocr: bool,
+    device: str,
+):
     """Build docling's PdfPipelineOptions for one route."""
     from docling.datamodel.pipeline_options import PdfPipelineOptions  # pyright: ignore[reportMissingImports]
     opts = PdfPipelineOptions(
@@ -120,14 +124,33 @@ def write_images(document, images_dir: Path) -> int:
     return written
 
 
-def _convert(converter_cls, input_format, pdf_format_option, opts, pdf: Path):
-    """Run docling once. Kept tiny so the OOM retry above reads clearly."""
-    return converter_cls(
+def _convert(
+    converter_cls,
+    input_format,
+    pdf_format_option,
+    opts,
+    pdf: Path,
+    page_range: tuple[int, int | None] | None = None,
+):
+    """Run docling once. Kept tiny so the OOM retry above reads clearly.
+
+    The page window goes to ``convert()`` as docling's 1-based inclusive
+    ``(start, end)``; an open end uses docling's own after-start bound. Older
+    docling releases without the argument convert the whole document.
+    """
+    converter = converter_cls(
         # docling 2.157 names this argument ``format_options`` (it was
         # ``format_to_options`` in the version this module was first written
         # against, which is what the integration test used to fail on).
         format_options={input_format.PDF: pdf_format_option(pipeline_options=opts)}
-    ).convert(str(pdf))
+    )
+    kwargs: dict = {}
+    if page_range is not None and "page_range" in inspect.signature(converter.convert).parameters:
+        import sys
+
+        start, end = page_range
+        kwargs["page_range"] = (start, end if end is not None else sys.maxsize)
+    return converter.convert(str(pdf), **kwargs)
 
 
 def export_document(document, images_dir: Path) -> str:
@@ -152,6 +175,7 @@ def run_extraction(
     force_ocr: bool,
     device: str,
     out_dir: Path,
+    page_range: tuple[int, int | None] | None = None,
 ) -> Intermediate:
     """Convert one PDF with docling into ``document.html`` plus ``images/``."""
     from docling.datamodel.base_models import InputFormat  # pyright: ignore[reportMissingImports]
@@ -170,13 +194,13 @@ def run_extraction(
 
     opts = pipeline_options(route, force_ocr, device)
     try:
-        result = _convert(DocumentConverter, InputFormat, PdfFormatOption, opts, pdf)
+        result = _convert(DocumentConverter, InputFormat, PdfFormatOption, opts, pdf, page_range)
     except Exception as exc:  # narrowed below by the OOM signature
         if device != "cuda" or "out of memory" not in str(exc).lower():
             raise
         log.warning("CUDA out of memory for %s; retrying on CPU", pdf)
         opts = pipeline_options(route, force_ocr, "cpu")
-        result = _convert(DocumentConverter, InputFormat, PdfFormatOption, opts, pdf)
+        result = _convert(DocumentConverter, InputFormat, PdfFormatOption, opts, pdf, page_range)
     document = _checked_document(result, pdf)
 
     html_text = export_document(document, images_dir)
@@ -214,8 +238,28 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--route", required=True, choices=[r.value for r in Route])
     parser.add_argument("--force-ocr", action="store_true", help="run OCR even on text pages")
     parser.add_argument("--device", default="auto", help="auto, cpu, cuda or mps")
+    parser.add_argument(
+        "--start-page",
+        type=int,
+        default=None,
+        help="first PDF page to process (1-based, inclusive)",
+    )
+    parser.add_argument(
+        "--end-page",
+        type=int,
+        default=None,
+        help="last PDF page to process (1-based, inclusive; default: last page)",
+    )
     parser.add_argument("--out", required=True, help="directory for the extraction artifacts")
     return parser
+
+
+def _page_range(args) -> tuple[int, int | None] | None:
+    """CLI page flags as docling's window, or None for the whole document."""
+    if args.start_page is None and args.end_page is None:
+        return None
+    start = args.start_page if args.start_page is not None else 1
+    return (start, args.end_page)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -230,6 +274,7 @@ def main(argv: list[str] | None = None) -> int:
             args.force_ocr,
             resolve_device(args.device),
             out,
+            _page_range(args),
         )
         payload = {
             "html": str(inter.html_path.relative_to(out)),

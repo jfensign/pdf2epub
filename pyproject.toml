@@ -15,6 +15,7 @@ dependencies = [
     "pillow",
     "watchdog",
     "ocrmypdf",
+    "latex2mathml",
 ]
 
 [project.optional-dependencies]

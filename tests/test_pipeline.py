@@ -84,7 +84,7 @@ def test_worker_timeout_escalates(tmp_cfg, make_text_pdf, monkeypatch):
     make_text_pdf(src, pages=4)
     calls = []
 
-    def flaky(pdf, route, force_ocr, cfg, workdir):
+    def flaky(pdf, route, force_ocr, cfg, workdir, *, page_range=None):
         calls.append(route)
         if route is Route.TEXT:
             raise WorkerTimeout("hang")
@@ -137,7 +137,7 @@ def test_low_yield_escalates_then_quarantines(tmp_cfg, make_text_pdf, monkeypatc
     make_text_pdf(src, pages=4)
     routes = []
 
-    def stub(pdf, route, force_ocr, cfg, workdir):
+    def stub(pdf, route, force_ocr, cfg, workdir, *, page_range=None):
         routes.append(route)
         inter = stub_intermediate(workdir)
         inter.meta = {"pages": 4, "chars": 40}  # 10 chars/page < LOW_YIELD_CHARS_PER_PAGE
@@ -179,7 +179,7 @@ def test_scan_prepass_reprofile_routes_the_worker(tmp_cfg, make_text_pdf, monkey
     monkeypatch.setattr(pipeline, "prepass", fake_prepass)
     routes = []
 
-    def spy(pdf, route, force_ocr, cfg, workdir):
+    def spy(pdf, route, force_ocr, cfg, workdir, *, page_range=None):
         routes.append(route)
         assert Path(pdf) != src  # the worker reads the prepass output, never the scan
         return stub_intermediate(workdir)
@@ -188,6 +188,39 @@ def test_scan_prepass_reprofile_routes_the_worker(tmp_cfg, make_text_pdf, monkey
     stub_happy_path(monkeypatch)
     res = convert_file(src, tmp_cfg)
     assert routes == [Route.TEXT] and res.ok
+
+
+def test_convert_file_applies_cfg_page_window(tmp_cfg, make_text_pdf, monkeypatch):
+    """Watch mode honours PDF2EPUB_START_PAGE/MAX_PAGES without any CLI flag."""
+    src = tmp_cfg.inbox / "window.pdf"
+    make_text_pdf(src, pages=2)
+    seen = []
+
+    def spy(pdf, route, force_ocr, cfg, workdir, *, page_range=None):
+        seen.append(page_range)
+        return stub_intermediate(workdir)
+
+    monkeypatch.setattr(pipeline, "run_worker", spy)
+    stub_happy_path(monkeypatch)
+    cfg = replace(tmp_cfg, start_page_from=3, max_pages_per_book=4)
+    res = convert_file(src, cfg)
+    assert res.ok and seen and all(p == (3, 6) for p in seen)
+
+
+def test_explicit_page_range_overrides_cfg(tmp_cfg, make_text_pdf, monkeypatch):
+    src = tmp_cfg.inbox / "window.pdf"
+    make_text_pdf(src, pages=2)
+    seen = []
+
+    def spy(pdf, route, force_ocr, cfg, workdir, *, page_range=None):
+        seen.append(page_range)
+        return stub_intermediate(workdir)
+
+    monkeypatch.setattr(pipeline, "run_worker", spy)
+    stub_happy_path(monkeypatch)
+    cfg = replace(tmp_cfg, start_page_from=3, max_pages_per_book=4)
+    res = convert_file(src, cfg, page_range=(10, None))
+    assert res.ok and seen and all(p == (10, None) for p in seen)
 
 
 def test_scan_meta_uses_original_source(tmp_cfg, make_text_pdf, monkeypatch):
@@ -354,7 +387,7 @@ def test_worker_warnings_reach_the_report(tmp_cfg, make_text_pdf, monkeypatch):
     src = tmp_cfg.inbox / "whiny.pdf"
     make_text_pdf(src, pages=2)
 
-    def chatty(pdf, route, force_ocr, cfg, workdir):
+    def chatty(pdf, route, force_ocr, cfg, workdir, *, page_range=None):
         inter = stub_intermediate(workdir)
         inter.meta = {
             "pages": 2,

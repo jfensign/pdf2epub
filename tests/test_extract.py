@@ -67,6 +67,42 @@ def test_run_worker_argv_and_out_dir(tmp_path, cfg, monkeypatch):
     assert inter.images_dir.name == "images"
 
 
+def test_run_worker_passes_page_range(cfg, monkeypatch, tmp_path):
+    calls = {}
+
+    def fake_run(cmd, timeout=None, **kw):
+        calls["cmd"] = cmd
+        out = Path(cmd[cmd.index("--out") + 1])
+        (out / "images").mkdir(parents=True, exist_ok=True)
+        (out / "document.html").write_text("<p>ok</p>")
+        (out / "intermediate.json").write_text('{"pages": 1, "chars": 10}')
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    run_worker(
+        Path("/x/a.pdf"), Route.TEXT, False, cfg, tmp_path, page_range=(10, 25)
+    )
+    cmd = calls["cmd"]
+    assert cmd[cmd.index("--start-page") + 1] == "10"
+    assert cmd[cmd.index("--end-page") + 1] == "25"
+
+
+def test_run_worker_omits_page_flags_by_default(cfg, monkeypatch, tmp_path):
+    calls = {}
+
+    def fake_run(cmd, timeout=None, **kw):
+        calls["cmd"] = cmd
+        out = Path(cmd[cmd.index("--out") + 1])
+        (out / "images").mkdir(parents=True, exist_ok=True)
+        (out / "document.html").write_text("<p>ok</p>")
+        (out / "intermediate.json").write_text('{"pages": 1, "chars": 10}')
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    run_worker(Path("/x/a.pdf"), Route.TEXT, False, cfg, tmp_path)
+    assert "--start-page" not in calls["cmd"] and "--end-page" not in calls["cmd"]
+
+
 def test_run_worker_timeout(cfg, monkeypatch, tmp_path):
     def boom(*a, **k):
         raise subprocess.TimeoutExpired(["x"], 1)
@@ -133,8 +169,15 @@ def _fake_extraction(monkeypatch, pages=3, chars=42, tables=1, figures=2):
     """Stand in for the docling call: write the artifacts the real worker leaves."""
     seen = {}
 
-    def fake(pdf, route, force_ocr, device, out_dir):
-        seen.update(pdf=pdf, route=route, force_ocr=force_ocr, device=device, out=out_dir)
+    def fake(pdf, route, force_ocr, device, out_dir, page_range=None):
+        seen.update(
+            pdf=pdf,
+            route=route,
+            force_ocr=force_ocr,
+            device=device,
+            out=out_dir,
+            page_range=page_range,
+        )
         (out_dir / "images").mkdir(parents=True, exist_ok=True)
         (out_dir / "document.html").write_text("<p>committee</p>")
         return Intermediate(
@@ -187,6 +230,27 @@ def test_worker_cli_accepts_scan_route_and_force_ocr(tmp_path, monkeypatch):
     assert seen["route"] is Route.SCAN and seen["force_ocr"] is True
 
 
+def test_worker_cli_passes_page_range(tmp_path, monkeypatch):
+    seen = _fake_extraction(monkeypatch)
+    rc = worker.main(
+        [
+            "--pdf", "/x/a.pdf", "--route", "text", "--device", "cpu",
+            "--start-page", "10", "--end-page", "25", "--out", str(tmp_path / "extract"),
+        ]
+    )
+    assert rc == 0
+    assert seen["page_range"] == (10, 25)
+
+
+def test_worker_cli_default_page_range_is_none(tmp_path, monkeypatch):
+    seen = _fake_extraction(monkeypatch)
+    rc = worker.main(
+        ["--pdf", "/x/a.pdf", "--route", "text", "--out", str(tmp_path / "extract")]
+    )
+    assert rc == 0
+    assert seen["page_range"] is None
+
+
 def test_worker_cli_rejects_unknown_route(tmp_path):
     with pytest.raises(SystemExit) as excinfo:
         worker.main(
@@ -196,7 +260,7 @@ def test_worker_cli_rejects_unknown_route(tmp_path):
 
 
 def test_worker_cli_failure_exits_1(tmp_path, monkeypatch, capsys):
-    def boom(pdf, route, force_ocr, device, out_dir):
+    def boom(pdf, route, force_ocr, device, out_dir, page_range=None):
         raise RuntimeError("docling exploded")
 
     monkeypatch.setattr(worker, "run_extraction", boom)

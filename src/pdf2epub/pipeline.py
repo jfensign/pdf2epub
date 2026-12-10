@@ -26,6 +26,7 @@ from pdf2epub.classify import (
 from pdf2epub.config import Config
 from pdf2epub.extract import Intermediate, run_worker
 from pdf2epub.images import apply_manifest, externalize_data_uris, optimize_images
+from pdf2epub.mathml import convert_math
 from pdf2epub.models import DocProfile, Route
 from pdf2epub.ocr_prepass import prepass
 from pdf2epub.package import book_meta, build_epub
@@ -61,6 +62,9 @@ class ExtractPlan:
     route: Route
     force_ocr: bool = False
     oversample: float | None = None
+    # 1-based inclusive page window from --start-page/--max-pages, or None.
+    page_start: int | None = None
+    page_end: int | None = None
 
 
 @dataclass
@@ -190,16 +194,18 @@ def _postprocess(
     manifest = optimize_images(inter.images_dir, images_out, cfg)
     html = apply_manifest(html, manifest)
     html, stats = repair_document(html, profile.lang, cfg)
+    html, formulas = convert_math(html)
     chapters = split_chapters(html, out_dir / "chapters", cfg)
     log.info(
         "postprocess: %d inline images, %d optimised, %d joins, %d furniture blocks, "
-        "%d headings mapped, %d images kept",
+        "%d headings mapped, %d images kept, %d formulas",
         embedded,
         len(manifest),
         stats.joins,
         stats.furniture_removed,
         stats.headings_mapped,
         stats.images,
+        formulas,
     )
     epub = out_dir / "book.epub"
     # Metadata comes from the *original* file: a prepass output is always named
@@ -266,7 +272,16 @@ def _attempt(
         used_profile = replace(reprofiled, route=route)
         plan = replace(plan, route=route)
 
-    inter = run_worker(source, plan.route, plan.force_ocr, cfg, workdir / f"extract{number}")
+    inter = run_worker(
+        source,
+        plan.route,
+        plan.force_ocr,
+        cfg,
+        workdir / f"extract{number}",
+        page_range=(plan.page_start, plan.page_end)
+        if plan.page_start is not None
+        else None,
+    )
     warnings = _worker_warnings(inter.meta)
     if warnings:
         # Exit 0 is not the same as a clean run; keep the complaint visible.
@@ -302,12 +317,33 @@ def _reject(src: Path, cfg: Config, data: ReportData) -> ConvertResult:
     )
 
 
-def convert_file(src: Path, cfg: Config) -> ConvertResult:
+def _cfg_page_window(cfg: Config) -> tuple[int, int | None] | None:
+    """The watch-mode page window implied by config, or None for whole books."""
+    if cfg.start_page_from is None:
+        return None
+    end = (
+        cfg.start_page_from + cfg.max_pages_per_book - 1
+        if cfg.max_pages_per_book is not None
+        else None
+    )
+    return (cfg.start_page_from, end)
+
+
+def convert_file(
+    src: Path, cfg: Config, page_range: tuple[int, int | None] | None = None
+) -> ConvertResult:
     """Convert one PDF, escalating routes up to ``cfg.max_attempts``, then publish or quarantine.
 
     Never raises for a bad input: an unreadable or encrypted PDF is quarantined with
     a report, and a queue transition records the failure (spec §7.7).
+
+    ``page_range`` is a 1-based ``(start, end)`` window with an open ``None`` end;
+    it survives every escalation attempt. When omitted, the configured
+    ``cfg.start_page_from`` / ``cfg.max_pages_per_book`` window applies, so
+    watch mode honours the same limits as the CLI.
     """
+    if page_range is None:
+        page_range = _cfg_page_window(cfg)
     started = time.monotonic()
     workdir = workdir_for(src, cfg)
     workdir.mkdir(parents=True, exist_ok=True)
@@ -330,6 +366,8 @@ def convert_file(src: Path, cfg: Config) -> ConvertResult:
 
     for number in range(1, cfg.max_attempts + 1):
         plan = escalation(profile, number)
+        if page_range is not None:
+            plan = replace(plan, page_start=page_range[0], page_end=page_range[1])
         began = time.monotonic()
         try:
             outcome = _attempt(src, cfg, workdir, profile, plan, number)
