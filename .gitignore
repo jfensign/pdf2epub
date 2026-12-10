@@ -7,3 +7,6 @@ tools/
 tests/corpus/*
 !**/.gitkeep
 __pycache__/
+
+# SDD working evidence (review diffs, prompts, contexts) — kept for provenance, not source.
+.superpowers/
