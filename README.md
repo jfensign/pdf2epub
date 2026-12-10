@@ -12,14 +12,14 @@ support) are broader than what EPUBCheck can see.
 
 ## Quick start (docker compose)
 
-The service ships in this repo's `docker-compose.yml` as `pdf2epub`:
+The service ships in this repo's `docker-compose.yml`:
 
 ```bash
 docker compose build pdf2epub   # first build pulls torch cu126 + deps (slow)
 docker compose up -d pdf2epub   # first start downloads docling/EasyOCR models
 ```
 
-Then **drop any PDF into `pdf2epub/inbox/`**. Within minutes (a 300-page book
+Then **drop any PDF into `inbox/`**. Within minutes (a 300-page book
 takes ~10–30 on CPU) you get in `pdf2epub/library/`:
 
 - `<slug>-<digest>.epub` — the converted book
@@ -68,7 +68,7 @@ Each PDF is classified, then routed by how much layout work it needs:
 Escalation is automatic: if a route's output fails the epubcheck gate or looks
 empty, the pipeline retries one level up. Set `PDF2EPUB_FORCE_ROUTE` (in
 `docker-compose.yml` environment) to `text`, `layout`, or `scan` to pin a
-route and skip classification when you already know what the book is.
+route, instead of trusting the classifier (see §2 of the design doc).
 
 ## Reading a report
 

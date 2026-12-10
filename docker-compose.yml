@@ -1,0 +1,31 @@
+name: pdf2epub
+
+# Standalone deployment: drop PDFs into ./inbox/, EPUBs + reports land in ./library/.
+# Set HOST_UID/HOST_GID to your user ids (id -u / id -g) before first up so the
+# container can read inbox/ and write library/ (default 1000).
+
+services:
+  pdf2epub:
+    build:
+      context: .
+      args:
+        HOST_UID: ${HOST_UID:-1000}
+        HOST_GID: ${HOST_GID:-1000}
+    container_name: pdf2epub
+    restart: unless-stopped
+    volumes:
+      - ./inbox:/inbox
+      - ./library:/library
+      - ./quarantine:/quarantine
+      - ./work:/work
+      - pdf2epub-models:/models
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  pdf2epub-models:
