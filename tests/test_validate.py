@@ -132,6 +132,16 @@ def dummy_epub(tmp_path) -> Path:
 
 
 @pytest.fixture
+def fake_jar(tmp_path) -> Path:
+    """A placeholder jar path for the mocked contract tests: ``epubcheck`` pre-checks
+    ``is_file`` before the (mocked) JVM call, and the real jar is not committed to
+    git, so these tests must pass on a clean checkout."""
+    jar = tmp_path / "epubcheck.jar"
+    jar.write_bytes(b"not a real jar")
+    return jar
+
+
+@pytest.fixture
 def monkeypatch_run(monkeypatch):
     """Patch ``subprocess.run`` with a :class:`_FakeRun`; return the instance factory."""
 
@@ -192,28 +202,28 @@ def test_corrupt_jar_is_unavailable_not_a_failure(tmp_path, good_epub):
 # --------------------------------------------------------------------------
 # contract: argv, counting, unavailable
 # --------------------------------------------------------------------------
-def test_command_is_java_jar_epub(monkeypatch_run, dummy_epub, epubcheck_jar, monkeypatch):
+def test_command_is_java_jar_epub(monkeypatch_run, dummy_epub, fake_jar, monkeypatch):
     """Brief's argv exactly: ``java -jar <jar> <epub>``, captured, 300 s timeout."""
     fake = monkeypatch_run(_FakeRun(0, _OK_REPORT))
-    res = epubcheck(dummy_epub, epubcheck_jar)
+    res = epubcheck(dummy_epub, fake_jar)
     call = fake.calls[0]
-    assert call["cmd"] == ["java", "-jar", str(epubcheck_jar), str(dummy_epub)]
+    assert call["cmd"] == ["java", "-jar", str(fake_jar), str(dummy_epub)]
     assert call["capture_output"] is True
     assert call["timeout"] == 300
     assert res.ok and res.errors == 0 and res.warnings == 0
 
 
-def test_counts_are_report_lines_not_the_summary(monkeypatch_run, dummy_epub, epubcheck_jar):
+def test_counts_are_report_lines_not_the_summary(monkeypatch_run, dummy_epub, fake_jar):
     """``ERROR(``/``FATAL(``/``WARNING(`` lines are counted; the ``Messages:`` line is not."""
     monkeypatch_run(_FakeRun(1, stdout=_REPORT_WITH_ERRORS))
-    res = epubcheck(dummy_epub, epubcheck_jar)
+    res = epubcheck(dummy_epub, fake_jar)
     assert not res.ok
     assert res.errors == 3  # two ERROR( + one FATAL(
     assert res.warnings == 2
     assert "NAV-010" in res.output
 
 
-def test_counts_include_stderr(monkeypatch_run, dummy_epub, epubcheck_jar):
+def test_counts_include_stderr(monkeypatch_run, dummy_epub, fake_jar):
     """EPUBCheck has historically written parts of its report to stderr."""
     monkeypatch_run(
         _FakeRun(
@@ -222,7 +232,7 @@ def test_counts_include_stderr(monkeypatch_run, dummy_epub, epubcheck_jar):
             stderr='ERROR(OPF-022): boom\nWARNING(NAV-010): meh\n',
         )
     )
-    res = epubcheck(dummy_epub, epubcheck_jar)
+    res = epubcheck(dummy_epub, fake_jar)
     assert res.errors == 1
     assert res.warnings == 1
 
@@ -233,7 +243,7 @@ def test_missing_jar_raises_unavailable(tmp_path, dummy_epub):
         epubcheck(dummy_epub, tmp_path / "absent.jar")
 
 
-def test_missing_java_raises_unavailable(monkeypatch_run, dummy_epub, epubcheck_jar):
+def test_missing_java_raises_unavailable(monkeypatch_run, dummy_epub, fake_jar):
     """No ``java`` on PATH raises GateUnavailable, not FileNotFoundError."""
 
     def _raise(_cmd, **_kwargs):
@@ -241,10 +251,10 @@ def test_missing_java_raises_unavailable(monkeypatch_run, dummy_epub, epubcheck_
 
     monkeypatch_run(_raise)
     with pytest.raises(GateUnavailable):
-        epubcheck(dummy_epub, epubcheck_jar)
+        epubcheck(dummy_epub, fake_jar)
 
 
-def test_timeout_raises_unavailable(monkeypatch_run, dummy_epub, epubcheck_jar):
+def test_timeout_raises_unavailable(monkeypatch_run, dummy_epub, fake_jar):
     """A hung JVM has no verdict to report, so the gate is unavailable."""
 
     def _raise(_cmd, **kwargs):
@@ -252,11 +262,11 @@ def test_timeout_raises_unavailable(monkeypatch_run, dummy_epub, epubcheck_jar):
 
     monkeypatch_run(_raise)
     with pytest.raises(GateUnavailable):
-        epubcheck(dummy_epub, epubcheck_jar)
+        epubcheck(dummy_epub, fake_jar)
 
 
-def test_jvm_death_without_report_raises_unavailable(monkeypatch_run, dummy_epub, epubcheck_jar):
+def test_jvm_death_without_report_raises_unavailable(monkeypatch_run, dummy_epub, fake_jar):
     """Exit != 0 with no EPUBCheck report at all (OOM, bad manifest) is unavailable."""
     monkeypatch_run(_FakeRun(1, stderr="Error: Could not find or load main package"))
     with pytest.raises(GateUnavailable):
-        epubcheck(dummy_epub, epubcheck_jar)
+        epubcheck(dummy_epub, fake_jar)
