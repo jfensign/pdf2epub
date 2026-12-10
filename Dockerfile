@@ -44,14 +44,29 @@ RUN java -jar /opt/epubcheck/epubcheck.jar --version
 # Run as an unprivileged user matching the host's (build.args HOST_UID/HOST_GID).
 # /models holds the named volume: docker copies the image's ownership on first
 # mount, so HF_HOME=/models/hf must be p2e-owned for docling/EasyOCR to download.
-RUN groupadd -g ${HOST_GID} p2e \
-    && useradd -m -u ${HOST_UID} -g ${HOST_GID} p2e \
+# Ubuntu 24.04 ships a 'ubuntu' user at uid 1000 (and optionally a group at
+# GID 1000 when HOST_GID is passed), so reuse those names when they collide
+# instead of failing groupadd/useradd; ownership is remounted via the chowns.
+RUN if getent group ${HOST_GID} >/dev/null; then \
+        group_name="$(getent group ${HOST_GID} | cut -d: -f1)"; \
+    elif getent group p2e >/dev/null; then \
+        groupadd -g ${HOST_GID} p2e; group_name=p2e; \
+    else \
+        groupadd -g ${HOST_GID} p2e; group_name=p2e; \
+    fi \
+    && if id -u ${HOST_UID} >/dev/null 2>&1; then \
+        user_name="$(id -un ${HOST_UID})"; \
+    elif id -u p2e >/dev/null 2>&1; then \
+        useradd -m -u ${HOST_UID} -g ${group_name} p2e; user_name=p2e; \
+    else \
+        useradd -m -u ${HOST_UID} -g ${group_name} p2e; user_name=p2e; \
+    fi \
     && mkdir -p /models/hf \
-    && chown -R p2e:p2e /models \
+    && chown -R ${user_name}:${group_name} /models \
     && mkdir -p /inbox /library /quarantine /work \
-    && chown p2e:p2e /inbox /library /quarantine /work
+    && chown ${user_name}:${group_name} /inbox /library /quarantine /work
 
-USER p2e
+USER ${HOST_UID}:${HOST_GID}
 
 # CMD, not ENTRYPOINT, so `docker compose exec pdf2epub pdf2epub convert ...` works.
 CMD ["pdf2epub", "serve"]
