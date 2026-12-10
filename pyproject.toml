@@ -19,7 +19,7 @@ dependencies = [
 
 [project.optional-dependencies]
 extract = ["docling"]
-dev = ["pytest", "ruff"]
+dev = ["pytest", "ruff", "pymupdf"]
 
 [project.scripts]
 pdf2epub = "pdf2epub.cli:main"
