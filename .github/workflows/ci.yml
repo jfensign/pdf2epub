@@ -26,6 +26,14 @@ jobs:
       - uses: astral-sh/setup-uv@445689ea25e0de0a23313031f5fe577c74ae45a1 # v6.3.0
         with:
           enable-cache: true
+      - name: Install document toolchain
+        # The suite builds real books and runs the OCR prepass: pandoc and
+        # tesseract are not on the runner image, the CJK fixture font is not
+        # either, and several pipeline tests shell out to ocrmypdf.
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            pandoc tesseract-ocr tesseract-ocr-eng ocrmypdf fonts-droid-fallback
       - run: uv sync --frozen --extra dev
       - run: uv run pytest -q -p no:cacheprovider
       - run: uv run ruff check src tests
