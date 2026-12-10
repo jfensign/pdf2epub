@@ -1,0 +1,21 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    # docling/torch move fast and break extraction; keep them human-reviewed.
+    ignore:
+      - dependency-name: docling
+      - dependency-name: torch
+    groups:
+      python-minor:
+        update-types: [minor, patch]
