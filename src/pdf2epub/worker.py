@@ -171,7 +171,7 @@ def run_extraction(
     opts = pipeline_options(route, force_ocr, device)
     try:
         result = _convert(DocumentConverter, InputFormat, PdfFormatOption, opts, pdf)
-    except Exception as exc:  # noqa: BLE001 — narrow only for the OOM signature
+    except Exception as exc:  # narrowed below by the OOM signature
         if device != "cuda" or "out of memory" not in str(exc).lower():
             raise
         log.warning("CUDA out of memory for %s; retrying on CPU", pdf)

@@ -10,3 +10,4 @@ __pycache__/
 
 # SDD working evidence (review diffs, prompts, contexts) — kept for provenance, not source.
 .superpowers/
+*.egg-info/
