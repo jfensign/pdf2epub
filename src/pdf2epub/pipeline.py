@@ -26,6 +26,7 @@ from pdf2epub.classify import (
 from pdf2epub.config import Config
 from pdf2epub.extract import Intermediate, run_worker
 from pdf2epub.images import apply_manifest, externalize_data_uris, optimize_images
+from pdf2epub.mathml import convert_math
 from pdf2epub.models import DocProfile, Route
 from pdf2epub.ocr_prepass import prepass
 from pdf2epub.package import book_meta, build_epub
@@ -193,16 +194,18 @@ def _postprocess(
     manifest = optimize_images(inter.images_dir, images_out, cfg)
     html = apply_manifest(html, manifest)
     html, stats = repair_document(html, profile.lang, cfg)
+    html, formulas = convert_math(html)
     chapters = split_chapters(html, out_dir / "chapters", cfg)
     log.info(
         "postprocess: %d inline images, %d optimised, %d joins, %d furniture blocks, "
-        "%d headings mapped, %d images kept",
+        "%d headings mapped, %d images kept, %d formulas",
         embedded,
         len(manifest),
         stats.joins,
         stats.furniture_removed,
         stats.headings_mapped,
         stats.images,
+        formulas,
     )
     epub = out_dir / "book.epub"
     # Metadata comes from the *original* file: a prepass output is always named
