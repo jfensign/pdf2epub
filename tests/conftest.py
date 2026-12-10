@@ -23,7 +23,14 @@ _ZH_SENTENCE = (
 )
 
 # Fallback CJK font so embedded Chinese text carries a ToUnicode map pypdf can read.
-_CJK_FONT = "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"
+_CJK_FONT = next(
+    (p for p in (
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ) if Path(p).exists()),
+    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+)
 
 
 @pytest.fixture
