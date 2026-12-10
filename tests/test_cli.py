@@ -34,7 +34,7 @@ def test_convert_invokes_pipeline(tmp_path, monkeypatch, cfg_env):
     src = tmp_path / "a.pdf"
     src.write_bytes(b"%PDF fake")
     monkeypatch.setattr(
-        cli, "convert_file", lambda s, c: ConvertResult(True, tmp_path / "a.epub", [], None)
+        cli, "convert_file", lambda s, c, page_range=None: ConvertResult(True, tmp_path / "a.epub", [], None)
     )
     (tmp_path / "a.epub").write_bytes(b"EPUB")
     assert cli.main(["convert", str(src), "-o", str(tmp_path / "out.epub")]) == 0
@@ -47,7 +47,7 @@ def test_convert_without_out_publishes_to_library(tmp_path, monkeypatch, cfg_env
     published = cfg_env / "library" / "a-abc.epub"
     published.parent.mkdir(parents=True, exist_ok=True)
     published.write_bytes(b"EPUB")
-    monkeypatch.setattr(cli, "convert_file", lambda s, c: ConvertResult(True, published, [], None))
+    monkeypatch.setattr(cli, "convert_file", lambda s, c, page_range=None: ConvertResult(True, published, [], None))
     assert cli.main(["convert", str(src)]) == 0
 
 
@@ -55,7 +55,7 @@ def test_convert_failure_exit_1(tmp_path, monkeypatch, cfg_env):
     src = tmp_path / "a.pdf"
     src.write_bytes(b"x")
     monkeypatch.setattr(
-        cli, "convert_file", lambda s, c: ConvertResult(False, None, [], None)
+        cli, "convert_file", lambda s, c, page_range=None: ConvertResult(False, None, [], None)
     )
     assert cli.main(["convert", str(src)]) == 1
 

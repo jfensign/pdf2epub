@@ -15,6 +15,8 @@ def test_defaults(tmp_path, monkeypatch):
     assert cfg.force_route is None
     # A container without a GPU must still boot: "auto" defers to resolve_device.
     assert cfg.device == "auto"
+    # Watch mode converts whole books unless a page window is configured.
+    assert cfg.start_page_from is None and cfg.max_pages_per_book is None
 
 
 def test_env_overrides(tmp_path):
@@ -25,7 +27,9 @@ def test_env_overrides(tmp_path):
         "PDF2EPUB_OCR_LANGS": "deu,eng", "PDF2EPUB_FORCE_ROUTE": "layout",
         "PDF2EPUB_JOB_TIMEOUT": "60", "PDF2EPUB_KEEP_BELOW_KB": "42",
         "PDF2EPUB_DEVICE": "cuda",
+        "PDF2EPUB_START_PAGE": "11", "PDF2EPUB_MAX_PAGES": "300",
     })
+    assert cfg.start_page_from == 11 and cfg.max_pages_per_book == 300
     assert cfg.inbox == Path("/in")
     assert cfg.ocr_languages == ("deu", "eng")
     assert cfg.keep_below_kb == 42

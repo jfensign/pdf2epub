@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import logging
 import shutil
+import sys
 from pathlib import Path
 
 from pdf2epub.config import Config
@@ -50,13 +51,32 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="copy the published EPUB here instead of leaving it in the library",
     )
+    convert.add_argument(
+        "--start-page",
+        type=int,
+        default=None,
+        help="first PDF page to convert (1-based, inclusive)",
+    )
+    convert.add_argument(
+        "--max-pages",
+        type=int,
+        default=None,
+        help="stop after this many pages (requires --start-page)",
+    )
 
     sub.add_parser("serve", help="watch the inbox and convert forever (docker/systemd)")
     return parser
 
 
-def _convert(src: str, out: str | None, cfg: Config) -> int:
-    result = convert_file(Path(src), cfg)
+def _convert(src: str, out: str | None, cfg: Config, args) -> int:
+    page_range = None
+    if args.start_page is not None or args.max_pages is not None:
+        if args.start_page is None:
+            print("error: --max-pages requires --start-page", file=sys.stderr)
+            return 2
+        end = args.start_page + args.max_pages - 1 if args.max_pages else None
+        page_range = (args.start_page, end)
+    result = convert_file(Path(src), cfg, page_range=page_range)
     if not result.ok:
         return 1
     assert result.epub is not None  # convert_file guarantees epub on ok
@@ -71,7 +91,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     cfg = Config.from_env()
     if args.cmd == "convert":
-        return _convert(args.src, args.out, cfg)
+        return _convert(args.src, args.out, cfg, args)
     # serve: the loop itself recovers interrupted jobs, so call run_forever
     # exactly once — calling startup() here too would double-recover.
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")

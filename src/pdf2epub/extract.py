@@ -51,6 +51,8 @@ def run_worker(
     force_ocr: bool,
     cfg: Config,
     workdir: Path,
+    *,
+    page_range: tuple[int, int | None] | None = None,
 ) -> Intermediate:
     """Run one extraction in a child process and return its artifacts.
 
@@ -76,6 +78,11 @@ def run_worker(
     ]
     if force_ocr:
         cmd.append("--force-ocr")
+    if page_range is not None:
+        start, end = page_range
+        cmd += ["--start-page", str(start)]
+        if end is not None:
+            cmd += ["--end-page", str(end)]
 
     try:
         completed = subprocess.run(

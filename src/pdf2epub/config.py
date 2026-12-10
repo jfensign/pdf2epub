@@ -37,6 +37,8 @@ class Config:
     keep_below_kb: int = 100
     chapter_split_kb: int = 120
     device: str = "auto"
+    start_page_from: int | None = None
+    max_pages_per_book: int | None = None
     epubcheck_jar: Path = _ROOT / "tools" / "epubcheck.jar"
     gate_enabled: bool = True
     css: Path = _ROOT / "reader.css"
@@ -61,6 +63,9 @@ class Config:
         force_route_raw = env.get("PDF2EPUB_FORCE_ROUTE")
         force_route = Route(force_route_raw) if force_route_raw else None
 
+        start_page_raw = env.get("PDF2EPUB_START_PAGE")
+        max_pages_raw = env.get("PDF2EPUB_MAX_PAGES")
+
         return cls(
             inbox=inbox,
             library=library,
@@ -82,4 +87,6 @@ class Config:
             not in ("0", "false", "no"),
             css=Path(env.get("PDF2EPUB_CSS", _ROOT / "reader.css")),
             force_route=force_route,
+            start_page_from=int(start_page_raw) if start_page_raw else None,
+            max_pages_per_book=int(max_pages_raw) if max_pages_raw else None,
         )
