@@ -117,6 +117,38 @@ share the content-hash publish stem, never clobber a different book.
 
 `.github/dependabot.yml`: weekly `github-actions` + `pip` (root). Free.
 
+## 1b. Amendment: vision layout pass (user directive, 2026-12-11)
+
+"The LLM should also be used to fix the layout (it is allowed to do some
+visual checks too)." Same containment model as §1: the model never runs code
+and never rewrites the document wholesale — proposals are verbatim-substring
+`{find,replace}` edits applied deterministically by us.
+
+- **Where:** `_postprocess`, after the text repair pass, before `split_chapters`.
+  Runs only if `cfg.llm_base_url` is set **and** `PDF2EPUB_LLM_LAYOUT=1`.
+- **Page mapping:** docling emits `data-page` divs
+  (`postprocess.py` `_page_elements`, :400); reuse it to slice the final HTML
+  into per-page fragments.
+- **Images:** render page *i* with PyMuPDF (`fitz.open(str(src_pdf))[i-1]`,
+  `get_pixmap(matrix=fitz.Matrix(s,s))`, `s` sized so max edge ≤1024px), JPEG
+  bytes. `import fitz` inside the function (extract extra only);
+  `ImportError` → warn + skip the whole layout pass.
+- **Vision request:** OpenAI content-parts message
+  `[{"type":"text",...},{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,..."}}]`;
+  model = `cfg.llm_vision_model` (empty ⇒ reuse `cfg.llm_model`).
+  Env: `PDF2EPUB_LLM_VISION_MODEL`, `PDF2EPUB_LLM_LAYOUT_MAX_PAGES=12`;
+  budget ≤2 vision calls/page (propose + verify).
+- **Page selection under cap:** classifier-flagged pages first (tables /
+  multi-column from the profile), then ascending page order; pages beyond the
+  cap are skipped and listed in the report.
+- **Verify loop:** after applying a page's edits, one second vision call (same
+  image + edited fragment); regressions are flagged in the report only — never
+  auto-rolled-back; EPUBCheck remains the hard gate.
+- **Report:** `llm-repair.json` gains `layout: [{page, issues, applied,
+  skipped, verified}]`.
+- **Config:** `llm_layout: bool = False`, `llm_vision_model: str = ""`
+  (empty ⇒ `llm_model`), `llm_layout_max_pages: int = 12`.
+
 ## Rollout
 
 Branch `feat/parity-and-llm-repair` from `9054864`; one PR; existing CI jobs

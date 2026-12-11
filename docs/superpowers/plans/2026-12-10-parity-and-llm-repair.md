@@ -199,8 +199,14 @@ def chat(prompt: str, cfg: Config) -> str        # POST {base}/chat/completions;
 def parse_edits(raw: str) -> list[dict]          # strips ``` fences; first { .. last }
 def apply_edits(html: str, edits: list[dict], max_edits: int) -> tuple[str, list[dict], list[dict]]
 def repair_html(html: str, cfg: Config) -> tuple[str, RepairReport]  # chunks ≤ cfg.llm_chunk_chars at <h[1-6] boundaries
+# --- layout pass (§1b) ---
+def layout_enabled(cfg: Config) -> bool          # bool(cfg.llm_base_url) and cfg.llm_layout
+def page_fragments(html: str) -> list[tuple[int, str]]  # [(page_no, str_of_data-page_div)] via postprocess._page_elements; pages without marker → []
+def render_page(src_pdf: Path, page_no: int, max_edge: int = 1024) -> bytes  # fitz (import inside), JPEG
+def vision_chat(prompt: str, jpeg: bytes, cfg: Config) -> str  # content-parts msg; data:image/jpeg;base64
+def repair_layout(html: str, src_pdf: Path, cfg: Config) -> tuple[str, list[dict]]  # per-page propose+verify, ≤2 calls/page; never raises
 ```
-Config additions (all via `Config.from_env`, same optional pattern): `llm_base_url: str = ""`, `llm_model: str = "default"`, `llm_api_key: str = ""`, `llm_timeout: int = 120`, `llm_max_edits: int = 200`, `llm_chunk_chars: int = 48000`.
+Config additions (all via `Config.from_env`, same optional pattern): `llm_base_url: str = ""`, `llm_model: str = "default"`, `llm_api_key: str = ""`, `llm_timeout: int = 120`, `llm_max_edits: int = 200`, `llm_chunk_chars: int = 48000`, `llm_layout: bool = False` (PDF2EPUB_LLM_LAYOUT truthy), `llm_vision_model: str = ""` (empty ⇒ llm_model), `llm_layout_max_pages: int = 12`.
 
 - [ ] Failing `tests/test_llm_repair.py` (monkeypatch `llm_repair.urlopen`):
   ```python
@@ -227,7 +233,26 @@ Config additions (all via `Config.from_env`, same optional pattern): `llm_base_u
       llm_report = asdict(rep)
       (out_dir / "llm-repair.json").write_text(json.dumps(llm_report, ensure_ascii=False, indent=2))
   ```
-  Carry `llm_report` on `_Outcome` into Task 5's sidecar call. `tests/test_config.py`: from_env defaults + overrides. README: "LLM assist (local-first)" section with copy-paste env examples for `llama-server` (`http://127.0.0.1:8080/v1`), Ollama (`http://host:11434/v1`), llama-swap (routes on `PDF2EPUB_LLM_MODEL`), OpenAI — plus the non-goal statement (model proposes edits; we never execute model-written code). Full suite → PASS. Commit: `feat(pipeline): opt-in local LLM repair pass (OpenAI-compatible)`.
+  Carry `llm_report` on `_Outcome` into Task 5's sidecar call. `tests/test_config.py`: from_env defaults + overrides. README: "LLM assist (local-first)" section with copy-paste env examples for `llama-server` (`http://127.0.0.1:8080/v1`), Ollama (`http://host:11434/v1`), llama-swap (routes on `PDF2EPUB_LLM_MODEL`), OpenAI — plus the non-goal statement (model proposes edits; we never execute model-written code).
+- [ ] Layout pass failing tests in `tests/test_llm_repair.py` (monkeypatch `llm_repair.urlopen` + `llm_repair.render_page`):
+  ```python
+  def test_layout_disabled_by_default(): assert layout_enabled(cfg(llm_layout=False)) is False
+  def test_page_fragments_splits_by_data_page():  # html with 2 <div data-page="N"> → [(1,...),(2,...)] content preserved
+  def test_repairs_applied_per_page(monkeypatch):  # fake vision replies {"edits":[...]}, {"issues":[]} → page edited, entry {page:1, applied:1, verified:True}
+  def test_non_substring_find_skipped_on_page(...)
+  def test_page_cap_prioritizes_flagged(cfg, monkeypatch):  # max_pages=1 + flagged page 7 → only page 7 called; others listed skipped
+  def test_vision_error_skips_page(monkeypatch):   # urlopen raises → repair_layout returns (html, [entries…]) no raise
+  def test_render_page_import_error_skips_pass(...):  # fitz missing (monkeypatch import) → ([], report-only) warn, html unchanged
+  ```
+  Run → FAIL. Implement per design §1b: propose prompt = page image + page HTML fragment, same `{"edits":[...]}` contract (system prompt adds layout-fix guidance: heading levels, `<p>`→`<table>`, column order, furniture, hyphenation); verify call shows image + edited fragment, reply `{"issues": [...]}` logged only; page order = classifier-flagged first (profile flags) then ascending, over-cap skipped; edits applied via shared `apply_edits` with `cfg.llm_max_edits` shared budget across pages.
+- [ ] Second pipeline hook after the text-repair hook:
+  ```python
+  if llm_repair.layout_enabled(cfg):
+      html, layout_entries = llm_repair.repair_layout(html, meta_src_or_src_pdf, cfg)
+      llm_report = {**(llm_report or {}), "layout": layout_entries}
+      (out_dir / "llm-repair.json").write_text(json.dumps(llm_report, ensure_ascii=False, indent=2))
+  ```
+  (src page numbers refer to the *conversion window*: fragment page_no is docling's data-page value — pass it straight to render_page, which indexes `fitz` pages 0-based ⇒ `page_no - 1`). Full suite → PASS. Commit: `feat(pipeline): opt-in vision layout repair pass with visual verify`.
 
 ### Task 8 — Integrate & PR
 
