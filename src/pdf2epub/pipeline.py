@@ -9,14 +9,17 @@ directories, and every job ends with a report next to its outcome (spec §8).
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
 import shutil
+import subprocess
 import time
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
+from pdf2epub import llm_repair
 from pdf2epub.classify import (
     LOW_YIELD_CHARS_PER_PAGE,
     EncryptedPdfError,
@@ -29,9 +32,10 @@ from pdf2epub.images import apply_manifest, externalize_data_uris, optimize_imag
 from pdf2epub.mathml import convert_math
 from pdf2epub.models import DocProfile, Route
 from pdf2epub.ocr_prepass import prepass
-from pdf2epub.package import book_meta, build_epub
+from pdf2epub.package import BookMeta, book_meta, build_epub
 from pdf2epub.postprocess import repair_document, split_chapters
 from pdf2epub.report import Attempt, GateReport, ReportData, write_report
+from pdf2epub.sidecars import MarkdownUnavailable, html_to_markdown, write_sidecars
 from pdf2epub.validate import GateUnavailable, epubcheck
 
 log = logging.getLogger("pdf2epub.pipeline")
@@ -73,6 +77,7 @@ class ConvertResult:
 
     ok: bool
     epub: Path | None
+    # Everything that shipped next to the EPUB: the two reports and the sidecars.
     reports: list[Path]
     quarantine: Path | None
     # Why a failure failed (e.g. the quarantine reason), so the service can
@@ -144,6 +149,10 @@ class _Outcome:
     chars_per_page: float
     profile: DocProfile
     warnings: tuple[str, ...] = ()
+    meta: BookMeta | None = None
+    markdown: Path | None = None
+    # Filled by the LLM repair stage (Task 7); nothing sets it yet.
+    llm_report: dict | None = None
 
 
 def _worker_warnings(meta: dict) -> tuple[str, ...]:
@@ -177,6 +186,18 @@ def _chars_per_page(meta: dict, ocr_pages: int | None) -> float:
     return chars_f / pages_f if pages_f > 0 else 0.0
 
 
+def _merged_source(chapters: list[Path], out_dir: Path) -> Path:
+    """Concatenate the chapter files, in order, into ``out_dir/"chapters-all.html"".
+
+    The chapters share a directory, so the merged document keeps resolving the
+    same images and stylesheet, and pandoc sees the whole book in reading order.
+    """
+    merged = out_dir / "chapters-all.html"
+    parts = [path.read_text(encoding="utf-8", errors="replace") for path in chapters]
+    merged.write_text("\n".join(parts), encoding="utf-8")
+    return merged
+
+
 def _postprocess(
     inter: Intermediate,
     src_pdf: Path,
@@ -184,8 +205,13 @@ def _postprocess(
     cfg: Config,
     out_dir: Path,
     meta_src_pdf: Path | None = None,
-) -> Path:
-    """Postprocess an extraction into an EPUB (spec §7.3): embed → optimise → repair → split → package."""
+) -> tuple[Path, BookMeta, Path | None, dict | None]:
+    """Postprocess an extraction into an EPUB (spec §7.3): embed → optimise → repair → split → package.
+
+    Returns ``(epub, meta, markdown, llm_report)``. ``markdown`` is the GFM sidecar
+    source and is ``None`` unless ``cfg.emit_markdown`` is set and pandoc produced
+    it. ``llm_report`` is ``None`` unless the LLM pass was configured (Task 7).
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     images_out = out_dir / "images"
     html = inter.html_path.read_text(encoding="utf-8", errors="replace")
@@ -195,6 +221,11 @@ def _postprocess(
     html = apply_manifest(html, manifest)
     html, stats = repair_document(html, profile.lang, cfg)
     html, formulas = convert_math(html)
+    # Page provenance and metadata come from the *original* file: a prepass output
+    # is always named ocr.pdf, so a scan with no embedded /Title would be titled
+    # "ocr", and its page numbers would index the wrong PDF.
+    meta_src = meta_src_pdf if meta_src_pdf is not None else src_pdf
+    html, llm_report = _llm_repair(html, meta_src, cfg, out_dir)
     chapters = split_chapters(html, out_dir / "chapters", cfg)
     log.info(
         "postprocess: %d inline images, %d optimised, %d joins, %d furniture blocks, "
@@ -208,11 +239,54 @@ def _postprocess(
         formulas,
     )
     epub = out_dir / "book.epub"
-    # Metadata comes from the *original* file: a prepass output is always named
-    # ocr.pdf, so a scan with no embedded /Title would be titled "ocr".
-    meta_src = meta_src_pdf if meta_src_pdf is not None else src_pdf
-    build_epub(chapters, images_out, book_meta(meta_src, profile), cfg.css, epub)
-    return epub
+    meta = book_meta(meta_src, profile, cfg)
+    build_epub(chapters, images_out, meta, cfg.css, epub)
+    markdown: Path | None = None
+    if cfg.emit_markdown:
+        # A sidecar is a convenience view of the book: a missing or failing
+        # pandoc must never turn a good conversion into a failed job.
+        try:
+            markdown = out_dir / "book.md"
+            html_to_markdown(
+                chapters[0] if len(chapters) == 1 else _merged_source(chapters, out_dir),
+                markdown,
+            )
+        except (MarkdownUnavailable, subprocess.SubprocessError, OSError) as exc:
+            log.warning("markdown sidecar skipped: %s", exc)
+            markdown = None
+    return epub, meta, markdown, llm_report
+
+
+LLM_REPORT_NAME = "llm-repair.json"
+
+
+def _llm_repair(
+    html: str, src_pdf: Path, cfg: Config, out_dir: Path
+) -> tuple[str, dict | None]:
+    """Run the configured LLM passes (Task 7) and return their combined report.
+
+    Both passes are opt-in and both are advisory: they may rewrite text inside the
+    tags the reader already has, but they never run model-written code, and the
+    EPUBCheck gate downstream still decides whether the book ships. The report is
+    ``None`` when neither pass ran, which is the default and keeps a plain
+    conversion plain; the HTML is returned either way, edited or not.
+    """
+    report: dict | None = None
+    if llm_repair.enabled(cfg):
+        html_, text_report = llm_repair.repair_html(html, cfg)
+        html = html_
+        report = asdict(text_report)
+    if llm_repair.layout_enabled(cfg):
+        html_, layout_entries = llm_repair.repair_layout(html, src_pdf, cfg)
+        html = html_
+        report = {**(report or {}), "layout": layout_entries}
+    if report is not None:
+        # Kept in the workdir, not the library: it is a diagnostic of what the
+        # model asked for, and the summary already rides in metadata.json.
+        (out_dir / LLM_REPORT_NAME).write_text(
+            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    return html, report
 
 
 def _gate(epub: Path, cfg: Config) -> GateReport:
@@ -293,10 +367,19 @@ def _attempt(
             f"ocr_low_yield: {chars:.1f} chars/page < {LOW_YIELD_CHARS_PER_PAGE}"
         )
 
-    epub = _postprocess(
+    epub, meta, markdown, llm_report = _postprocess(
         inter, source, used_profile, cfg, workdir / f"build{number}", meta_src_pdf=src
     )
-    return _Outcome(epub, _gate(epub, cfg), chars, used_profile, warnings)
+    return _Outcome(
+        epub,
+        _gate(epub, cfg),
+        chars,
+        used_profile,
+        warnings,
+        meta=meta,
+        markdown=markdown,
+        llm_report=llm_report,
+    )
 
 
 def _reject(src: Path, cfg: Config, data: ReportData) -> ConvertResult:
@@ -409,6 +492,21 @@ def convert_file(
                           None, None, elapsed())
         # Same stem as the EPUB, so a book and its report stay paired (spec §8).
         reports = list(write_report(cfg.library, published.stem, data))
+        if outcome.meta is not None:
+            # metadata.json always ships; the .md only when it was produced.
+            try:
+                reports += write_sidecars(
+                    library=cfg.library,
+                    stem=published.stem,
+                    meta=outcome.meta,
+                    profile=outcome.profile,
+                    gate=outcome.gate,
+                    epub=published,
+                    markdown_src=outcome.markdown if cfg.emit_markdown else None,
+                    llm=outcome.llm_report,
+                )
+            except OSError as exc:  # sidecars never fail a conversion
+                log.warning("sidecars skipped: %s", exc)
         log.info("published %s -> %s", src.name, published)
         return ConvertResult(ok=True, epub=published, reports=reports, quarantine=None)
 

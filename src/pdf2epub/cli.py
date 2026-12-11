@@ -10,6 +10,7 @@ interrupted jobs and then watches ``cfg.inbox`` forever (Ctrl-C exits 130).
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import logging
 import shutil
 import sys
@@ -44,7 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     convert = sub.add_parser("convert", help="convert one PDF and exit")
-    convert.add_argument("src", help="path to the source PDF")
+    convert.add_argument("src", help="path to a PDF, or a directory of PDFs (batch)")
     convert.add_argument(
         "-o",
         "--out",
@@ -63,12 +64,23 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="stop after this many pages (requires --start-page)",
     )
+    convert.add_argument("--title", default=None, help="override the book title")
+    convert.add_argument("--author", default=None, help="override the author")
+    convert.add_argument(
+        "--lang", default=None, help="override the EPUB language tag (e.g. en, zh)"
+    )
 
     sub.add_parser("serve", help="watch the inbox and convert forever (docker/systemd)")
     return parser
 
 
 def _convert(src: str, out: str | None, cfg: Config, args) -> int:
+    cfg = dataclasses.replace(
+        cfg,
+        title_override=args.title,
+        author_override=args.author,
+        lang_override=args.lang,
+    )
     page_range = None
     if args.start_page is not None or args.max_pages is not None:
         if args.start_page is None:
@@ -76,6 +88,23 @@ def _convert(src: str, out: str | None, cfg: Config, args) -> int:
             return 2
         end = args.start_page + args.max_pages - 1 if args.max_pages else None
         page_range = (args.start_page, end)
+    p = Path(src)
+    if p.is_dir():
+        if out is not None:
+            print("error: -o is not supported for directory batches", file=sys.stderr)
+            return 2
+        pdfs = sorted(p.glob("*.pdf"))
+        if not pdfs:
+            print(f"error: no PDFs found in {p}", file=sys.stderr)
+            return 2
+        ok = failed = 0
+        for pdf in pdfs:
+            r = convert_file(pdf, cfg, page_range=page_range)
+            ok += r.ok
+            failed += not r.ok
+            print(f"{pdf.name}: {'ok' if r.ok else 'FAILED'}")
+        print(f"{ok} ok, {failed} failed")
+        return 1 if failed else 0
     result = convert_file(Path(src), cfg, page_range=page_range)
     if not result.ok:
         return 1

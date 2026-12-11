@@ -294,6 +294,20 @@ def test_resolve_device_falls_back_to_cpu(monkeypatch):
     assert worker.resolve_device("cuda") == "cuda"  # an explicit choice is respected
 
 
+def test_resolve_device_prefers_cuda_then_mps(monkeypatch):
+    fake = types.ModuleType("torch")
+    attrs = {
+        "cuda": types.SimpleNamespace(is_available=lambda: False),
+        "backends": types.SimpleNamespace(
+            mps=types.SimpleNamespace(is_available=lambda: True)
+        ),
+    }
+    for key, value in attrs.items():
+        setattr(fake, key, value)
+    monkeypatch.setitem(sys.modules, "torch", fake)
+    assert worker.resolve_device("auto") == "mps"
+
+
 def _install_fake_docling(monkeypatch, *, with_do_layout):
     """Register just enough fake docling modules for ``worker.pipeline_options``."""
 

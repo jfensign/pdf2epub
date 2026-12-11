@@ -13,9 +13,12 @@ Two kinds of test live here:
 
 from __future__ import annotations
 
+import posixpath
+import re
 import shutil
 import subprocess
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -129,6 +132,48 @@ def test_build_epub_embeds_images_and_cover(tmp_path, png_factory):
     opf = _opf(z)
     assert "<dc:creator" in opf and "Ann" in opf
     assert 'properties="cover-image"' in opf  # manifest entry pandoc ≥ 3.1 uses for the cover
+
+
+@requires_pandoc
+def test_media_paths_survive(tmp_path, png_factory):
+    """Every raster asset ships under media/ with all references rewritten (parity §3).
+
+    pandoc >= 3.7 renames embedded media to opaque ``fileN.ext``, so the parity
+    invariant asserted here is the *layout* (all raster entries under
+    ``media/``, spine and manifest pointing at them, no stale source paths),
+    not the survival of the original basename.
+    """
+    ch = tmp_path / "ch"
+    ch.mkdir()
+    images = tmp_path / "img"
+    png_factory(images / "plate-01.jpg", 60, 80)
+    _write_chapter(ch / "chapter-00.html", "Plate", "Body.", img="plate-01.jpg")
+    out = tmp_path / "book.epub"
+    build_epub([ch / "chapter-00.html"], images, BookMeta("Plate", None, "en"), CSS, out)
+
+    z = zipfile.ZipFile(out)
+    names = z.namelist()
+    media = [n for n in names if n.lower().endswith((".jpg", ".jpeg", ".png", ".gif", ".webp"))]
+    assert media, names
+    assert all(n.startswith("media/") for n in media), media
+    # every XHTML spine file references the shipped media path, never the source name
+    spine = [n for n in names if n.endswith((".xhtml", ".html")) and "nav" not in n]
+    referenced: set[str] = set()
+    for entry_name in spine:
+        text = z.read(entry_name).decode("utf-8", "replace")
+        base = posixpath.dirname(entry_name)
+        for ref in re.findall(r'src="([^"#\s]+)"', text):
+            resolved = posixpath.normpath(posixpath.join(base, ref))
+            assert resolved in media, (entry_name, ref, media)
+            referenced.add(resolved)
+    assert referenced and referenced <= set(media), (sorted(referenced), sorted(media))
+    assert 'src="plate-01.jpg"' not in "".join(z.read(n).decode("utf-8", "replace") for n in spine)
+    assert 'src="image' not in "".join(z.read(n).decode("utf-8", "replace") for n in spine)
+    # manifest agrees — no dangling hrefs
+    opf = _opf(z).replace("../", "")
+    for entry in media:
+        assert f'href="{entry}"' in opf, (entry, opf)
+    assert 'properties="cover-image"' in opf
 
 
 @requires_pandoc
@@ -341,3 +386,57 @@ def test_book_meta_unreadable_file_falls_back(tmp_path, profile_stub):
 def test_book_meta_lang_mapping(profile_stub, lang, expected):
     meta = book_meta(Path("nowhere.pdf"), profile_stub(lang=lang))
     assert meta.lang == expected
+
+
+# --------------------------------------------------------------------------
+# metadata overrides (CLI --title/--author/--lang)
+# --------------------------------------------------------------------------
+def test_book_meta_overrides_win(cfg, make_scan_pdf, profile_stub, tmp_path):
+    """Each override wins independently over what the PDF and profile say."""
+    c = replace(cfg, title_override="Override", author_override="A. Author", lang_override="de")
+    meta = book_meta(make_scan_pdf(tmp_path / "s.pdf"), profile_stub(), cfg=c)
+    assert (meta.title, meta.author, meta.lang) == ("Override", "A. Author", "de")
+
+
+def test_book_meta_overrides_are_partial(cfg, make_scan_pdf, profile_stub, tmp_path):
+    """Setting only one override leaves the other fields computed as before."""
+    src = make_scan_pdf(tmp_path / "s.pdf")
+    c = replace(cfg, lang_override="de")
+    meta = book_meta(src, profile_stub(), cfg=c)
+    base = book_meta(src, profile_stub())
+    assert meta.lang == "de"
+    assert meta.title == base.title and meta.author == base.author
+
+
+def test_book_meta_without_cfg_unchanged(cfg, make_scan_pdf, profile_stub, tmp_path):
+    src = make_scan_pdf(tmp_path / "s.pdf")
+    meta = book_meta(src, profile_stub())  # legacy 2-arg call shape
+    meta2 = book_meta(src, profile_stub(), cfg=cfg)  # cfg without overrides
+    assert meta == meta2
+
+
+@requires_pandoc
+def test_lang_override_reaches_the_book(cfg, make_scan_pdf, profile_stub, tmp_path):
+    """Integration: ``lang_override`` lands in the packed book.
+
+    The brief asks for ``xml:lang="de"`` in ``content.opf``, but pandoc 3.1.3
+    carries the language in the OPF as ``<dc:language>`` only (verified against
+    the container's pandoc); ``xml:lang`` is written on the packaged XHTML
+    documents. Assert both, whichever file the version puts each in.
+    """
+    ch = tmp_path / "ch"
+    ch.mkdir()
+    _write_chapter(ch / "chapter-00.html", "Kapitel", "Text.")
+    out = tmp_path / "book.epub"
+    c = replace(cfg, lang_override="de")
+    meta = book_meta(make_scan_pdf(tmp_path / "s.pdf"), profile_stub(), cfg=c)
+    build_epub([ch / "chapter-00.html"], ch, meta, CSS, out)
+
+    z = zipfile.ZipFile(out)
+    assert "<dc:language>de</dc:language>" in _opf(z)
+    docs = "".join(
+        z.read(n).decode("utf-8", "replace")
+        for n in z.namelist()
+        if n.endswith((".xhtml", ".html"))
+    )
+    assert 'xml:lang="de"' in docs
