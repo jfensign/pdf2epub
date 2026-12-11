@@ -82,11 +82,17 @@ step() { printf '\n==> %s\n' "$1"; }
 VENV="$ROOT/.venv"
 # The gate's own tools (pytest when the environment lacks it, pip-audit, bandit) live in a venv
 # of their own, so the gate never adds a package to the environment under test. In --image mode
-# that venv has to survive between docker runs: one `docker run` is one throwaway container, so
-# a package installed inside one call is gone in the next. The state directory is therefore
-# mounted at the same path inside every container. The image is never modified, and the code
-# under test still comes from the image's system site-packages.
+# those venvs have to survive between docker runs: one `docker run` is one throwaway container,
+# so a package installed inside one call is gone in the next. The state directory is therefore
+# mounted writable into every container.
+#
+# Each environment gets its own state directory. A venv records the interpreter that created it
+# in `bin/python` and in every generated script's shebang, so one directory shared between host
+# and container produces a venv that names a path the other side does not have: the container
+# fails with "cannot execute: required file not found", the host with ModuleNotFoundError.
+# Both images here happen to run Python 3.12.3, which makes the collision easy to miss.
 GATE_HOME="${TMPDIR:-/tmp}/pdf2epub-gate"
+if [ "$MODE" = image ]; then GATE_HOME="${TMPDIR:-/tmp}/pdf2epub-gate-image"; fi
 mkdir -p "$GATE_HOME"
 GATE_VENV=""          # where pytest lives if the environment has none
 AUDIT_VENV=""         # where pip-audit and bandit live
@@ -134,23 +140,25 @@ in_env() {
 }
 
 # venv -m builder, written once so the container can call it too (a shell function defined here
-# would not exist inside `docker run bash -c`). Idempotent, so repeated calls are just a test.
+# would not exist inside `docker run bash -c`). A stamp file decides whether the directory is the
+# venv this run wants: checking for a file we wrote is honest, where testing for "some python
+# version" and installing into an unknown venv would not be.
 cat > "$GATE_HOME/mkvenv.sh" <<'EOS'
 #!/usr/bin/env bash
-# mkvenv.sh <python> <target-venv-dir> [package ...]
-# Exit 3 if the venv exists but is incomplete: a directory someone deleted a piece out of is
-# older state this script cannot repair by itself.
+# mkvenv.sh <python> <target-venv-dir> <profile> [package ...]
+# <profile> is a short token naming what the venv is for ("gate", "audit"); it is recorded in
+# <target>.stamp together with the interpreter version, and a mismatch means a rebuild. Any
+# remaining arguments are packages installed into the fresh venv.
 set -euo pipefail
-PY="$1"; TARGET="$2"; shift 2
-if [ -d "$TARGET" ]; then
-    [ -x "$TARGET/bin/python" ] || exit 3
-    for exe in "$@"; do [ -x "$TARGET/bin/$exe" ] || exit 3; done
-    exit 0
-fi
-"$PY" -m venv "$TARGET"
+PY="$1"; TARGET="$2"; PROFILE="$3"; shift 3
+VERSION="$("$PY" -V 2>&1)"
+STAMP="$TARGET.stamp"
+if [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$PROFILE $VERSION" ]; then exit 0; fi
+rm -rf "$TARGET"
+"$PY" -m venv --system-site-packages "$TARGET"
 "$TARGET/bin/pip" install --quiet -U pip
 [ $# -gt 0 ] && "$TARGET/bin/pip" install --quiet "$@"
-exit 0
+printf '%s %s' "$PROFILE" "$VERSION" > "$STAMP"
 EOS
 chmod +x "$GATE_HOME/mkvenv.sh"
 # The path the active environment sees for that script: the same file, addressed as the host
@@ -158,22 +166,22 @@ chmod +x "$GATE_HOME/mkvenv.sh"
 MKVENV="$GATE_HOME/mkvenv.sh"
 if [ "$MODE" = image ]; then MKVENV="$GATE_MOUNT/mkvenv.sh"; fi
 
-# $1 is the venv directory, $2 the packages to install (quoted together), $3 the executables
-# whose absence means the directory is stale rather than usable.
+# $1 is the venv directory, $2 the profile token, $3 the packages to install (quoted together).
+# Every venv is created with --system-site-packages so it stays small: the gate venv adds only
+# the dev extras on top of the packages the environment already has.
 make_venv() {
-    # `|| rc=$?` because `set -e` would otherwise end the script on the first non-zero return
-    # and the case below — the only place that turns exit 3 into a readable hint — never runs.
-    local rc=0
-    in_env "$MKVENV $BOOTSTRAP_PY $1 $2" || rc=$?
-    case $rc in
-        0) return 0 ;;
-        3) printf '%s exists but is missing an executable it should have.\nRun: rm -rf %s\n' \
-                "$1" "$(dirname "$1")" >&2; exit 1 ;;
-        *) printf 'could not create %s\n' "$(dirname "$1")" >&2; exit 1 ;;
-    esac
+    in_env "$MKVENV $BOOTSTRAP_PY $1 $2 $3" || {
+        printf 'could not create %s\nRun: rm -rf %s\n' "$1" "$(dirname "$1")" >&2
+        exit 1
+    }
 }
 if [ "$MODE" = image ]; then
-    make_venv "$GATE_VENV" "" ""
+    # The worker image installs `.[extract]`, not `.[dev]`, so pytest, ruff and PyMuPDF are missing
+    # from its system site-packages and the suite cannot even be collected without them. They are
+    # installed by name (below) rather than by reinstalling the project's extras: the checkout is
+    # mounted read-only, so `pip install '.[dev]'` cannot write src/pdf2epub.egg-info and fails
+    # with "Cannot update time stamp of directory". `pdf2epub` itself comes from PYTHONPATH=/src/src.
+    make_venv "$GATE_VENV" gate ""
 fi
 
 # pytest and ruff are dev deps, so they are already in the venv; anything the gate still needs
@@ -192,7 +200,7 @@ ensure_dev() {
 }
 
 # Tools that are not dev dependencies: pip-audit and bandit.
-make_audit_venv() { make_venv "$AUDIT_VENV" "pip-audit uv" "pip-audit uv"; }
+make_audit_venv() { make_venv "$AUDIT_VENV" audit "pip-audit uv"; }
 
 FAILED=""
 note_failure() { FAILED="$FAILED $1"; printf '\n!!! FAILED: %s\n' "$1"; }
@@ -201,6 +209,10 @@ note_failure() { FAILED="$FAILED $1"; printf '\n!!! FAILED: %s\n' "$1"; }
 if [ "$SKIP_TESTS" = 1 ]; then
     step "1/3 tests: skipped (--skip-tests)"
 else
+    # conftest.py imports fitz at module scope, so PyMuPDF is needed to collect the suite at all;
+    # in --image mode the image does not carry it (it is a dev-only dependency) and it lands in
+    # the gate venv, where --system-site-packages lets it satisfy the tests' `import fitz`.
+    ensure_dev fitz pymupdf
     ensure_dev pytest pytest
     step "1/3 tests: $TEST_TARGET"
     # -p no:cacheprovider: the image mount is read-only.
