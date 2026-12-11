@@ -12,6 +12,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 5
     # docling/torch move fast and break extraction; keep them human-reviewed.
     ignore:
       - dependency-name: docling
