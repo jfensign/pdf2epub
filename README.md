@@ -117,13 +117,14 @@ default — with no endpoint configured nothing is sent anywhere, and a conversi
 is identical to the ones above.
 
 The pass is **conservative by construction**. The model writes no code and
-touches no files: it may only answer with JSON edits of the shape
-`{"op": "replace", "old": "...", "new": "..."}`, and every edit is checked
-before it lands — `old` must appear exactly once in the HTML, and `new` must
-parse and must not introduce an element the spine schema forbids. Anything else
-is counted as `skipped`. A pass that cannot reach the model hands back the HTML
-as it found it, so a sick server costs you the polish and nothing else; the
-epubcheck gate remains the real quality contract.
+touches no files: it may only answer with a JSON object of the shape
+`{"edits": [{"find": "...", "replace": "...", "why": "..."}]}`, and every edit is
+checked before it lands — `find` must be a verbatim substring of the HTML as it is
+*at that moment* (so an earlier edit cannot leave a later one stale), it is applied
+once, and the whole conversion has a hard edit budget. Anything else is counted as
+`skipped` with a reason. A pass that cannot reach the model hands back the HTML as it
+found it, so a sick server costs you the polish and nothing else; the epubcheck gate
+remains the real quality contract.
 
 Point it at anything that serves OpenAI-compatible `/v1/chat/completions`:
 
@@ -172,6 +173,33 @@ against real models** — the tests drive it with a fake endpoint — so treat
 When either pass runs it writes `<workdir>/build1/llm-repair.json` and its
 summary rides along in the metadata sidecar as `llm_repair`.
 
+### Known limitations
+
+This pass is new, and three of its edges are not closed yet.
+
+- **Page anchors are docling-only.** Both passes find pages by the `data-page`
+  attribute, which only docling's HTML export writes. The markdown and fitz
+  extraction routes strip it, so a book that arrives by one of those routes has
+  no page markers: the layout pass reports `no data-page markers to anchor pages,
+  skipped` and does nothing, and the text pass chunks the file as one window
+  instead of per page. The same applies whenever the pipeline escalates to a
+  non-docling extractor.
+- **Page rendering is not in the image yet.** `PyMuPDF` is in the `dev` extra but
+  not in the worker image, so `PDF2EPUB_LLM_LAYOUT=1` is inert inside Docker: the
+  report says `PyMuPDF is not installed, layout pass skipped`. Host installs
+  (`pip install ".[dev,extract]"`) do have it. Adding it to the image is a
+  Dockerfile change that has not been made.
+- **The vision half has never seen a real model.** Every test drives it with a
+  fake endpoint, so no prompt shape here is verified against an actual vision
+  model, and its latency and token cost per page are unmeasured. Run it on a book
+  you can afford to re-convert, and read `llm-repair.json` before trusting the
+  result.
+
+A high `skipped` count is not a failure: it is the verbatim-substring rule refusing
+to apply edits it cannot locate exactly, which is the intended outcome when a small
+model paraphrases `find` instead of quoting it. For how the pass is built and what
+that means for changing it, see [`docs/llm-repair.md`](docs/llm-repair.md).
+
 ## Reading a report
 
 - **Classification** — detected language, text coverage, chosen route.
@@ -201,6 +229,32 @@ unless you point it at a real book:
 PDF2EPUB_E2E_PDF=tests/corpus/<book>.pdf \
     .venv/bin/python -m pytest tests/test_e2e_container.py -q -x -s
 ```
+
+## Quality gate
+
+One command runs the checks CI gates on, locally, in either environment:
+
+```bash
+./scripts/quality-gate.sh                      # .venv: full suite + pinned dependency audit
+./scripts/quality-gate.sh --image              # the container image books are converted in
+./scripts/quality-gate.sh --venv --lint --bandit --audit-deps   # everything
+```
+
+- `--venv` uses the `.venv` from `./scripts/dev-setup.sh` (what CI's `unit` job
+  mirrors); `--image` runs the same suite inside the `pdf2epub` image (CI's
+  `integration` job), mounted read-only so nothing writes into your tree.
+- `--lint` runs `ruff check src tests`, `--bandit` runs bandit over `src`
+  (`QUALITY_GATE_BANDIT_SEV=-lll` for MEDIUM and above), `--skip-tests` skips
+  pytest, and `QUALITY_GATE_TESTS='-k llm_repair'` narrows it for a fast loop.
+- The audit is `pip-audit`, and it runs inside the environment under test (its `uv` and
+  `pip-audit` live in a throwaway gate venv, never in yours). `--audit-deps` scans the
+  versions `uv.lock` pins for a user — nothing is installed, ~150 distributions in
+  seconds, and it matches CI's dependency scan. The default scans everything actually
+  installed: more honest for `--image`, slower, and it can report findings in the base
+  image you cannot fix here. A transient OSV timeout is not a code failure; rerun it.
+- CI already runs pytest, ruff, and a dependency audit on every push. The script
+  is for running the same gate before you push, and for the `--image` mode CI
+  only reaches on `main`.
 
 ## Corpus
 
