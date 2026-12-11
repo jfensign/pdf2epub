@@ -10,6 +10,7 @@ import pytest
 
 from pdf2epub import pipeline
 from pdf2epub.extract import Intermediate, WorkerTimeout
+from pdf2epub.llm_repair import RepairReport
 from pdf2epub.models import DocProfile, Lang, Route
 from pdf2epub.ocr_prepass import PrepassResult
 from pdf2epub.pipeline import convert_file, escalation, publish_name
@@ -521,3 +522,106 @@ def test_reject_of_identical_bytes_reuses_the_name(tmp_cfg):
         "same.report.json",
         "same.report.md",
     ]
+
+
+# --- LLM repair pass (Task 7, design section 1 and 1b) ---------------------
+
+
+def _epub_chapter_text(epub: Path) -> str:
+    """Every XHTML part of a published EPUB, concatenated."""
+    with zipfile.ZipFile(epub) as archive:
+        return "".join(
+            archive.read(name).decode("utf-8", "replace")
+            for name in archive.namelist()
+            if name.endswith((".xhtml", ".html"))
+        )
+
+
+def test_llm_repair_edits_ship_in_the_book_and_the_report(tmp_cfg, make_text_pdf, monkeypatch):
+    """Section 1: an endpoint turns the conservative cleaner on, and it is recorded."""
+    src = tmp_cfg.inbox / "repair.pdf"
+    make_text_pdf(src, pages=2)
+    monkeypatch.setattr(pipeline, "run_worker", lambda *a, **k: stub_intermediate(a[-1]))
+    stub_happy_path(monkeypatch)
+    seen: list[str] = []
+
+    def fake_repair(html: str, cfg):
+        seen.append(html)
+        return html.replace("committee", "COMMITTEE"), RepairReport(
+            model=cfg.llm_model, base_url=cfg.llm_base_url, applied=1, skipped=2
+        )
+
+    monkeypatch.setattr(pipeline.llm_repair, "repair_html", fake_repair)
+    cfg = replace(
+        tmp_cfg, llm_base_url="http://127.0.0.1:8080/v1", llm_api_key="sekrit-value"
+    )
+
+    res = convert_file(src, cfg)
+
+    assert res.ok and res.epub is not None
+    assert len(seen) == 1, "one pass over the postprocessed HTML"
+    assert "COMMITTEE" in _epub_chapter_text(res.epub)
+    sidecar = pipeline.workdir_for(src, cfg) / "build1" / "llm-repair.json"
+    assert json.loads(sidecar.read_text(encoding="utf-8"))["applied"] == 1
+    meta = json.loads(
+        (cfg.library / f"{res.epub.stem}.metadata.json").read_text(encoding="utf-8")
+    )
+    assert meta["llm_repair"]["applied"] == 1 and meta["llm_repair"]["skipped"] == 2
+    # A report travels with the book, so the API key must never be in it.
+    assert "sekrit-value" not in json.dumps(meta)
+
+
+def test_llm_layout_entries_merge_into_the_report(tmp_cfg, make_text_pdf, monkeypatch):
+    """Section 1b: per-page layout entries join the same report under ``layout``."""
+    src = tmp_cfg.inbox / "layout.pdf"
+    make_text_pdf(src, pages=2)
+    monkeypatch.setattr(pipeline, "run_worker", lambda *a, **k: stub_intermediate(a[-1]))
+    stub_happy_path(monkeypatch)
+    rendered: list[str] = []
+
+    def fake_layout(html, src_pdf, cfg):
+        rendered.append(Path(src_pdf).name)
+        return html, [{"page": 2, "applied": 1, "verified": True, "issues": []}]
+
+    monkeypatch.setattr(
+        pipeline.llm_repair,
+        "repair_html",
+        lambda html, cfg: (html, RepairReport(model="m", base_url="u")),
+    )
+    monkeypatch.setattr(pipeline.llm_repair, "repair_layout", fake_layout)
+    cfg = replace(tmp_cfg, llm_base_url="http://127.0.0.1:8080/v1", llm_layout=True)
+
+    res = convert_file(src, cfg)
+
+    assert res.ok and res.epub is not None
+    assert rendered == ["layout.pdf"], "pages render from the original PDF, not a prepass"
+    sidecar = pipeline.workdir_for(src, cfg) / "build1" / "llm-repair.json"
+    assert json.loads(sidecar.read_text(encoding="utf-8"))["layout"][0]["page"] == 2
+    meta = json.loads(
+        (cfg.library / f"{res.epub.stem}.metadata.json").read_text(encoding="utf-8")
+    )
+    assert meta["llm_repair"]["layout"][0]["applied"] == 1
+
+
+def test_llm_pass_is_off_without_configuration(tmp_cfg, make_text_pdf, monkeypatch):
+    """No endpoint, no request: the default conversion must stay byte-identical."""
+    src = tmp_cfg.inbox / "plain.pdf"
+    make_text_pdf(src, pages=2)
+    monkeypatch.setattr(pipeline, "run_worker", lambda *a, **k: stub_intermediate(a[-1]))
+    stub_happy_path(monkeypatch)
+
+    def never(html, cfg):
+        raise AssertionError("the LLM pass must not run unconfigured")
+
+    monkeypatch.setattr(pipeline.llm_repair, "repair_html", never)
+    monkeypatch.setattr(pipeline.llm_repair, "repair_layout", never)
+
+    res = convert_file(src, tmp_cfg)
+
+    assert res.ok and res.epub is not None
+    assert not (pipeline.workdir_for(src, tmp_cfg) / "build1" / "llm-repair.json").exists()
+    meta = json.loads(
+        (tmp_cfg.library / f"{res.epub.stem}.metadata.json").read_text(encoding="utf-8")
+    )
+    assert meta["llm_repair"] is None
+    assert "committee" in _epub_chapter_text(res.epub)

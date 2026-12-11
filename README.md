@@ -108,6 +108,70 @@ empty, the pipeline retries one level up. Set `PDF2EPUB_FORCE_ROUTE` (in
 `docker-compose.yml` environment) to `text`, `layout`, or `scan` to pin a
 route, instead of trusting the classifier (see §2 of the design doc).
 
+## LLM assist (local-first)
+
+An optional cleanup pass can ask a local model for help with the mess a
+converter leaves behind: headings that never became `<h2>`, running headers
+surviving as body text, a paragraph glued to a page number. It is off by
+default — with no endpoint configured nothing is sent anywhere, and a conversion
+is identical to the ones above.
+
+The pass is **conservative by construction**. The model writes no code and
+touches no files: it may only answer with JSON edits of the shape
+`{"op": "replace", "old": "...", "new": "..."}`, and every edit is checked
+before it lands — `old` must appear exactly once in the HTML, and `new` must
+parse and must not introduce an element the spine schema forbids. Anything else
+is counted as `skipped`. A pass that cannot reach the model hands back the HTML
+as it found it, so a sick server costs you the polish and nothing else; the
+epubcheck gate remains the real quality contract.
+
+Point it at anything that serves OpenAI-compatible `/v1/chat/completions`:
+
+```bash
+# llama.cpp server
+PDF2EPUB_LLM_BASE_URL=http://127.0.0.1:8080/v1
+PDF2EPUB_LLM_MODEL=qwen2.5-7b-instruct
+
+# Ollama
+PDF2EPUB_LLM_BASE_URL=http://host.docker.internal:11434/v1
+PDF2EPUB_LLM_MODEL=qwen2.5:7b
+
+# llama-swap — a route name is just a model name here
+PDF2EPUB_LLM_BASE_URL=http://llama-swap:8080/v1
+PDF2EPUB_LLM_MODEL=qwen-7b-for-headings
+
+# OpenAI, if you must — there are plenty of local options now
+PDF2EPUB_LLM_BASE_URL=https://api.openai.com/v1
+PDF2EPUB_LLM_API_KEY=sk-...
+```
+
+The key travels in a request header and nowhere else: not in a report, a sidecar,
+or a log line. The knobs are `PDF2EPUB_LLM_MAX_EDITS` (200 — this is a polish
+pass, not a rewrite), `PDF2EPUB_LLM_CHUNK_CHARS` (48000) and
+`PDF2EPUB_LLM_TIMEOUT` (120).
+
+**Vision layout** is a second, separate opt-in for the pages the text pass cannot
+help with, where a two-column scan or a table lost its shape. Each page is
+rendered to an image — that needs `PyMuPDF` (`pip install pymupdf`; it is in the
+`dev` extra but not yet in the worker image, and without it the pass logs one
+warning, reports no layout pages, and leaves the book alone) — and asked twice:
+once for edits, then once about the result.
+
+```bash
+PDF2EPUB_LLM_LAYOUT=1
+PDF2EPUB_LLM_VISION_MODEL=qwen2.5vl:7b    # falls back to PDF2EPUB_LLM_MODEL
+PDF2EPUB_LLM_LAYOUT_MAX_PAGES=12          # the vision budget
+```
+
+The second call exists for you, not for the pipeline: its issues are logged and
+reported, but an edited page is never reverted, because "fix the fix" loops are
+where agents burn their budgets. This half ships documented and **untested
+against real models** — the tests drive it with a fake endpoint — so treat
+`PDF2EPUB_LLM_LAYOUT=1` as experimental and read what comes back.
+
+When either pass runs it writes `<workdir>/build1/llm-repair.json` and its
+summary rides along in the metadata sidecar as `llm_repair`.
+
 ## Reading a report
 
 - **Classification** — detected language, text coverage, chosen route.
@@ -115,6 +179,9 @@ route, instead of trusting the classifier (see §2 of the design doc).
 - **Gate** — epubcheck `errors` (any error quarantines the book) and `warnings`;
   `status` is `ok`, `failed`, `unavailable` (jar could not run — see `reason`) or
   `skipped` (gate disabled).
+- **llm_repair** — `null` unless the LLM pass ran (see *LLM assist*); then the
+  model and endpoint called, the edits applied and skipped, and one entry per
+  vision page with its applied count, whether the verify call answered, its issues.
 - **Outcome** — `published` path or `quarantine` path plus `error`, and total
   wall time. `"gate": {"status": "ok", "ok": true, "errors": 0}` in the JSON is
   the pass mark.
