@@ -255,7 +255,7 @@ def test_scan_meta_uses_original_source(tmp_cfg, make_text_pdf, monkeypatch):
     seen = []
     real_book_meta = pipeline.book_meta
 
-    def spy_book_meta(pdf, profile):
+    def spy_book_meta(pdf, profile, cfg=None):
         seen.append(Path(pdf))
         return real_book_meta(pdf, profile)
 

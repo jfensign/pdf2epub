@@ -43,6 +43,11 @@ class Config:
     gate_enabled: bool = True
     css: Path = _ROOT / "reader.css"
     force_route: Route | None = None
+    # CLI-only metadata overrides (--title/--author/--lang): deliberately not
+    # read from any PDF2EPUB_* key, so they never leak into the watch service.
+    title_override: str | None = None
+    author_override: str | None = None
+    lang_override: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Config:

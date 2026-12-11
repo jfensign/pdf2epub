@@ -36,3 +36,14 @@ def test_env_overrides(tmp_path):
     assert cfg.force_route is Route.LAYOUT
     assert cfg.job_timeout_seconds == 60
     assert cfg.device == "cuda"
+
+
+def test_overrides_are_cli_only(tmp_path, monkeypatch):
+    """Metadata overrides are CLI-only: no ``PDF2EPUB_*`` env key may feed them."""
+    monkeypatch.setenv("PDF2EPUB_TITLE", "noise")  # env must NOT feed overrides
+    monkeypatch.setenv("PDF2EPUB_AUTHOR", "noise")
+    monkeypatch.setenv("PDF2EPUB_LANG", "noise")
+    cfg = Config.from_env({"PDF2EPUB_INBOX": str(tmp_path / "i")})
+    assert cfg.title_override is None
+    assert cfg.author_override is None
+    assert cfg.lang_override is None

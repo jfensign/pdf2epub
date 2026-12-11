@@ -211,7 +211,7 @@ def _postprocess(
     # Metadata comes from the *original* file: a prepass output is always named
     # ocr.pdf, so a scan with no embedded /Title would be titled "ocr".
     meta_src = meta_src_pdf if meta_src_pdf is not None else src_pdf
-    build_epub(chapters, images_out, book_meta(meta_src, profile), cfg.css, epub)
+    build_epub(chapters, images_out, book_meta(meta_src, profile, cfg), cfg.css, epub)
     return epub
 
 

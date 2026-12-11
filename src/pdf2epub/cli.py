@@ -10,6 +10,7 @@ interrupted jobs and then watches ``cfg.inbox`` forever (Ctrl-C exits 130).
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import logging
 import shutil
 import sys
@@ -63,12 +64,23 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="stop after this many pages (requires --start-page)",
     )
+    convert.add_argument("--title", default=None, help="override the book title")
+    convert.add_argument("--author", default=None, help="override the author")
+    convert.add_argument(
+        "--lang", default=None, help="override the EPUB language tag (e.g. en, zh)"
+    )
 
     sub.add_parser("serve", help="watch the inbox and convert forever (docker/systemd)")
     return parser
 
 
 def _convert(src: str, out: str | None, cfg: Config, args) -> int:
+    cfg = dataclasses.replace(
+        cfg,
+        title_override=args.title,
+        author_override=args.author,
+        lang_override=args.lang,
+    )
     page_range = None
     if args.start_page is not None or args.max_pages is not None:
         if args.start_page is None:

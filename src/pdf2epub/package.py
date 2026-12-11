@@ -30,6 +30,7 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 from pypdf.generic import NullObject
 
+from pdf2epub.config import Config
 from pdf2epub.models import DocProfile, Lang
 
 PANDOC_PROG = "pandoc"
@@ -51,14 +52,27 @@ class BookMeta:
     lang: str
 
 
-def book_meta(src_pdf: Path, profile: DocProfile) -> BookMeta:
-    """Return the book metadata for ``src_pdf`` as classified by ``profile``."""
+def book_meta(src_pdf: Path, profile: DocProfile, cfg: Config | None = None) -> BookMeta:
+    """Return the book metadata for ``src_pdf`` as classified by ``profile``.
+
+    When ``cfg`` carries CLI metadata overrides (``title_override`` /
+    ``author_override`` / ``lang_override``), each one wins independently over
+    the computed value; without them the result is exactly as before.
+    """
     info = _pdf_info(src_pdf)
-    return BookMeta(
+    meta = BookMeta(
         title=info.get("/Title") or src_pdf.stem,
         author=info.get("/Author") or None,
         lang="zh" if profile.lang in (Lang.ZH, Lang.MIXED) else "en",
     )
+    if cfg is not None:
+        if cfg.title_override:
+            meta.title = cfg.title_override
+        if cfg.author_override:
+            meta.author = cfg.author_override
+        if cfg.lang_override:
+            meta.lang = cfg.lang_override
+    return meta
 
 
 def build_epub(
