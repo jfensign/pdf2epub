@@ -15,6 +15,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     pandoc openjdk-21-jre-headless ghostscript unpaper fontconfig \
     fonts-dejavu-core fonts-noto-cjk libgl1 curl unzip && rm -rf /var/lib/apt/lists/*
 
+# Ubuntu 24.04 ships python3-wheel 0.42.0, which CVE-2026-24049 covers (fixed upstream in 0.46.2).
+# Canonical's fix for 24.04 is an Ubuntu Pro / ESM package (0.42.0-2ubuntu0.1~esm1) that this base
+# image cannot install, so the copy `pip-audit` inspects is replaced with a PyPI one instead of
+# being excluded from the audit. Two obvious approaches do not work: a plain `pip install -U wheel`
+# refuses to uninstall a debian package ("Cannot uninstall wheel 0.42.0, RECORD file not found" —
+# the distro ships no RECORD), and purging python3-wheel also removes python3-pip, which depends on
+# it. `--ignore-installed` puts the fixed copy in /usr/local, which shadows the distro copy: the
+# check below is what proves that, because an overlay the audit still read as 0.42.0 would be worse
+# than no attempt at all. Only the build-time `wheel` CLI needs this; pip vendors its own copy.
+# Placed before the COPY layers so editing src/ does not re-run it.
+RUN python3 -m pip install --no-cache-dir --break-system-packages --ignore-installed 'wheel>=0.46.2' \
+    && python3 -c "import wheel; assert wheel.__version__ >= '0.46.2', wheel.__version__"
+
 WORKDIR /app
 COPY pyproject.toml reader.css ./
 COPY src ./src
