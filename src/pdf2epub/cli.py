@@ -45,7 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     convert = sub.add_parser("convert", help="convert one PDF and exit")
-    convert.add_argument("src", help="path to the source PDF")
+    convert.add_argument("src", help="path to a PDF, or a directory of PDFs (batch)")
     convert.add_argument(
         "-o",
         "--out",
@@ -88,6 +88,23 @@ def _convert(src: str, out: str | None, cfg: Config, args) -> int:
             return 2
         end = args.start_page + args.max_pages - 1 if args.max_pages else None
         page_range = (args.start_page, end)
+    p = Path(src)
+    if p.is_dir():
+        if out is not None:
+            print("error: -o is not supported for directory batches", file=sys.stderr)
+            return 2
+        pdfs = sorted(p.glob("*.pdf"))
+        if not pdfs:
+            print(f"error: no PDFs found in {p}", file=sys.stderr)
+            return 2
+        ok = failed = 0
+        for pdf in pdfs:
+            r = convert_file(pdf, cfg, page_range=page_range)
+            ok += r.ok
+            failed += not r.ok
+            print(f"{pdf.name}: {'ok' if r.ok else 'FAILED'}")
+        print(f"{ok} ok, {failed} failed")
+        return 1 if failed else 0
     result = convert_file(Path(src), cfg, page_range=page_range)
     if not result.ok:
         return 1
