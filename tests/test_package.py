@@ -176,6 +176,108 @@ def test_media_paths_survive(tmp_path, png_factory):
     assert 'properties="cover-image"' in opf
 
 
+def _synthetic_epub(path: Path, nav_text: str, opf_text: str, nav_name="EPUB/nav.xhtml"):
+    """Minimal epub zip so the toc fallback pass can be tested without pandoc."""
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("mimetype", "application/epub+zip")
+        archive.writestr("META-INF/container.xml", "<?xml version='1.0'?><container/>")
+        archive.writestr(nav_name, nav_text)
+        archive.writestr("EPUB/content.opf", opf_text)
+        archive.writestr("EPUB/text/ch001.xhtml", "<html><body><p>Body.</p></body></html>")
+
+
+OPF_WITH_SPINE = """<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="id">urn:uuid:1</dc:identifier>
+    <dc:title>The Long &amp; Winding Book</dc:title>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="ch001" href="text/ch001.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="nav" linear="no"/>
+    <itemref idref="ch001"/>
+  </spine>
+</package>"""
+
+
+def _nav_with(empty_toc: str) -> str:
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>t</title></head><body>\n'
+        '<nav epub:type="toc" id="toc"><h1 id="toc-title">t</h1>'
+        + empty_toc
+        + '</nav>\n</body></html>'
+    )
+
+
+@pytest.mark.parametrize("empty_toc", ['<ol class="toc" />', '<ol class="toc"></ol>', '<ol class="toc">\n  </ol>'])
+def test_nav_toc_fallback_injects_one_entry(tmp_path, empty_toc):
+    """Empty toc list → one <li> at the first content document, title-escaped.
+
+    Regression for the heading-less-PDF quarantine: pandoc's bare ``<ol/>``
+    failed epubcheck with ``element "ol" incomplete; missing required element
+    "li"`` (RSC-005), so every PDF whose staged HTML had no headings was
+    rejected. The pass must not run when the toc already has entries.
+    """
+    from pdf2epub.package import _ensure_nav_toc
+
+    out = tmp_path / "book.epub"
+    _synthetic_epub(out, _nav_with(empty_toc), OPF_WITH_SPINE)
+    _ensure_nav_toc(out)
+    nav = zipfile.ZipFile(out).read("EPUB/nav.xhtml").decode("utf-8")
+    assert re.search(r'<ol class="toc"><li><a href="text/ch001.xhtml">The Long &amp; Winding Book</a></li></ol>', nav)
+    assert not re.search(r"<ol\b[^>]*?/>|<ol\b[^>]*>\s*</ol>", nav)
+
+
+def test_nav_toc_fallback_is_noop_when_toc_has_entries(tmp_path):
+    """A populated toc is byte-identical after the pass."""
+    from pdf2epub.package import _ensure_nav_toc
+
+    nav_text = _nav_with('<ol class="toc"><li><a href="text/ch001.xhtml">Ch</a></li></ol>')
+    out = tmp_path / "book.epub"
+    _synthetic_epub(out, nav_text, OPF_WITH_SPINE)
+    _ensure_nav_toc(out)
+    assert zipfile.ZipFile(out).read("EPUB/nav.xhtml") == nav_text.encode("utf-8")
+
+
+def test_first_spine_href_skips_nav(tmp_path):
+    """Pandoc's nav entry (href ``nav.xhtml``) is never the toc target."""
+    from pdf2epub.package import _first_spine_href
+
+    assert _first_spine_href(OPF_WITH_SPINE) == "text/ch001.xhtml"
+
+
+@requires_pandoc
+def test_heading_less_book_still_gets_a_valid_toc(tmp_path):
+    """The toc nav never ships an empty ``<ol>`` to epubcheck.
+
+    The PDF pipeline produces heading-less chapter HTML whenever heading
+    staging no-ops (exported HTML without data-page markers); a bare
+    ``<ol/>`` then fails RSC-005 and quarantines the book. Pandoc sometimes
+    backfills the entry itself, so the invariant is asserted, not the fix.
+    """
+    ch = tmp_path / "ch"
+    ch.mkdir()
+    path = ch / "chapter-00.html"
+    path.write_text(
+        "<html><head><title>Chapter</title></head><body><p>No headings at all.</p></body></html>",
+        encoding="utf-8",
+    )
+    out = tmp_path / "book.epub"
+    build_epub([path], ch, BookMeta("Plain", None, "en"), CSS, out)
+    z = zipfile.ZipFile(out)
+    nav = z.read(next(n for n in z.namelist() if n.endswith("nav.xhtml"))).decode("utf-8")
+    toc_match = re.search(r'<nav\b[^>]*epub:type="toc"[^>]*>.*?</nav>', nav, re.DOTALL)
+    assert toc_match is not None, nav
+    toc = toc_match.group(0)
+    assert not re.search(r'<ol\b[^>]*/>|<ol\b[^>]*>\s*</ol>', toc), toc
+    assert re.search(r"<li[^>]*>\s*<a[^>]*href=", toc), toc
+
+
 @requires_pandoc
 def test_chinese_lang_and_toc_depth_reach_the_book(tmp_path):
     """``lang=zh`` is what makes a CJK book render with the right hyphenation."""
