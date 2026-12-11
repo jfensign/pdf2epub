@@ -18,8 +18,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY pyproject.toml reader.css ./
 COPY src ./src
+# TORCH_INDEX selects the PyTorch wheel index: default cu126 (CUDA, the CI-tested
+# profile); pass an empty value for plain PyPI torch (CPU), or
+# --build-arg TORCH_INDEX=https://download.pytorch.org/whl/rocm6.2 for AMD ROCm.
+ARG TORCH_INDEX=https://download.pytorch.org/whl/cu126
 RUN python3 -m pip install --no-cache-dir --break-system-packages \
-    --extra-index-url https://download.pytorch.org/whl/cu126 ".[extract]"
+    $( [ -n "$TORCH_INDEX" ] && printf -- '--extra-index-url %s' "$TORCH_INDEX" ) ".[extract]"
 
 # EPUBCheck from the official release, not COPYed from the gitignored host tools/:
 # the jar's MANIFEST Class-Path requires its sibling lib/*.jar, so both are

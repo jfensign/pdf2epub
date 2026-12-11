@@ -55,6 +55,44 @@ Two housekeeping notes:
   `docker compose exec pdf2epub pdf2epub convert /inbox/some.pdf` (paths are
   inside the container: `inbox/` is mounted at `/inbox`).
 
+## GPU & platform support
+
+The image installs torch from the PyTorch wheel index chosen by the
+`TORCH_INDEX` build arg (default `cu126`):
+
+- **CUDA (NVIDIA)** — the flagship profile, the only one CI tests. The
+  default image ships torch cu126, so the quick start above is all it takes.
+- **ROCm (AMD)** — a build profile, untested in CI. One command:
+
+  ```bash
+  docker build --build-arg TORCH_INDEX=https://download.pytorch.org/whl/rocm6.2 -t pdf2epub:rocm .
+  ```
+
+  ROCm torch builds expose CUDA, so device auto-detection needs no change.
+  Map the AMD devices in `docker-compose.yml` (compose translates `devices:`
+  into the API's `device_requests`):
+
+  ```yaml
+  services:
+    pdf2epub:
+      image: pdf2epub:rocm
+      devices:
+        - /dev/kfd:/dev/kfd
+        - /dev/dri:/dev/dri
+  ```
+
+  An empty value (`--build-arg TORCH_INDEX=`) installs plain PyPI torch
+  (CPU-only wheels).
+- **Apple Silicon (MPS)** — host-only: `pip install ".[extract]"` on macOS.
+  `resolve_device` auto-detects MPS after CUDA; the Linux container image
+  has no MPS runtime, so this path never runs inside Docker.
+- **Windows** — unsupported. Docker Desktop on WSL2 is the documented path
+  (CUDA works through the WSL2 drivers).
+
+Why only CUDA is flagship: CI can only test CUDA on this host. The ROCm,
+MPS, and Windows paths ship on trust — the code detects them, but only
+NVIDIA is continuously verified.
+
 ## How conversion works
 
 Each PDF is classified, then routed by how much layout work it needs:
