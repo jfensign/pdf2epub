@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from pdf2epub.postprocess import _page_elements, _parse
 
@@ -85,6 +85,37 @@ class RepairReport:
 def enabled(cfg) -> bool:
     """The pass is opt-in: configuring a base URL is the only switch it needs."""
     return bool(cfg.llm_base_url)
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    """Refuse to replay a request at whatever host a 3xx points at.
+
+    Every request this module makes carries ``Authorization: Bearer <llm_api_key>``,
+    and the base URL comes from the environment, so following a redirect would hand
+    that token to a host we were never told to talk to. Returning ``None`` is urllib's
+    signal for "do not follow", which surfaces the 3xx to the caller as
+    :class:`urllib.error.HTTPError` -- and a failed repair pass publishes the book
+    as-is, which is always better than leaking the key.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+# One opener for the whole module. The handler above subclasses the default redirect
+# handler on purpose: build_opener() refuses to install two handlers whose class is
+# already present, and identity-matching a subclass is how it stays out of the way.
+_OPENER = build_opener(_NoRedirect)
+
+
+def _open(request: Request, timeout: float):
+    """Send a prepared request. The module's only door to the network.
+
+    Bandit's ``B310`` audit lives here because this is the one place a URL is opened,
+    and the scheme was already checked by :func:`_endpoint` before any request was
+    built -- ``file:`` and friends cannot reach this function.
+    """
+    return _OPENER.open(request, timeout=timeout)  # noqa: B310  # scheme checked by _endpoint
 
 
 def _endpoint(cfg) -> str:
@@ -158,7 +189,7 @@ def _completion(
     if cfg.llm_api_key:
         headers["Authorization"] = f"Bearer {cfg.llm_api_key}"
     request = Request(_endpoint(cfg), data=body, headers=headers, method="POST")
-    with urlopen(request, timeout=cfg.llm_timeout) as response:
+    with _open(request, cfg.llm_timeout) as response:
         raw_body = response.read().decode("utf-8", "replace")
     try:
         data = json.loads(raw_body)

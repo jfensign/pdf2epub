@@ -1,15 +1,17 @@
 """Tests for the local-first LLM repair pass (spec §1, §1b).
 
 No test here touches the network: every request is intercepted by monkeypatching
-``llm_repair.urlopen`` (a module-level name, which is why the module imports the
-function rather than the module).
+``llm_repair._open`` (the module's single door to the network, which is why the
+module builds one no-redirect opener instead of calling ``urlopen`` at the call site).
 """
 
 import base64
 import io
 import json
 from dataclasses import replace
+from email.message import Message as HTTPMessage
 from urllib.error import URLError
+from urllib.request import HTTPRedirectHandler
 
 import pytest
 
@@ -39,14 +41,14 @@ def make_cfg(tmp_path, **overrides):
 
 
 def reply(content):
-    """A fake ``urlopen`` response carrying one assistant message."""
+    """A fake opener response carrying one assistant message."""
     return io.BytesIO(
         json.dumps({"choices": [{"message": {"content": content}}]}).encode("utf-8")
     )
 
 
 def fake_urlopen(monkeypatch, contents, *, errors=None):
-    """Patch ``llm_repair.urlopen`` to answer with ``contents`` in order.
+    """Patch ``llm_repair._open`` to answer with ``contents`` in order.
 
     Returns ``(requests, calls)``: the captured :class:`Request` objects and the
     list of timeout kwargs, so a test can assert on both request bodies and transport.
@@ -62,7 +64,7 @@ def fake_urlopen(monkeypatch, contents, *, errors=None):
             raise failures.pop(0)
         return reply(queue.pop(0) if queue else contents[-1])
 
-    monkeypatch.setattr(llm_repair, "urlopen", _open)
+    monkeypatch.setattr(llm_repair, "_open", _open)
     return requests, timeouts
 
 
@@ -79,6 +81,53 @@ def body(request):
 def test_enabled_only_with_base_url(tmp_path):
     assert enabled(make_cfg(tmp_path)) is False
     assert enabled(make_cfg(tmp_path, llm_base_url="http://127.0.0.1:8080/v1")) is True
+
+
+def test_non_http_base_url_never_reaches_the_network(tmp_path, monkeypatch):
+    """A mistyped scheme must fail before urllib is asked to open anything.
+
+    ``urlopen`` happily opens ``file:`` URLs, so a typo in an env var would otherwise
+    become "POST the prompt to a local path".
+    """
+    requests, _ = fake_urlopen(monkeypatch, ['{"edits":[]}'])
+    cfg = make_cfg(tmp_path, llm_base_url="file:///tmp/v1")
+
+    with pytest.raises(llm_repair.BadResponse, match="must be http\\(s\\)"):
+        llm_repair._endpoint(cfg)
+
+    # And the pass itself fails open: unchanged HTML, no request sent.
+    out, report = repair_html("<p>text</p>", cfg)
+    assert (out, report.applied, requests) == ("<p>text</p>", 0, [])
+
+
+def test_opener_has_no_way_to_follow_a_redirect():
+    """The opener must not be able to replay our bearer token at another host.
+
+    A 3xx from a proxy would otherwise be followed with ``Authorization: Bearer
+    <llm_api_key>`` intact, so the opener installs our refusing handler and no
+    redirect handler at all -- the default one being present would mean redirects
+    are still followed.
+    """
+    handlers = llm_repair._OPENER.handlers  # type: ignore[attr-defined]  # documented urllib internals
+    assert any(type(h) is llm_repair._NoRedirect for h in handlers), handlers
+    assert sum(isinstance(h, HTTPRedirectHandler) for h in handlers) == 1, (
+        "the default redirect handler must not still be installed"
+    )
+
+
+def test_redirect_response_is_not_applied(tmp_path, monkeypatch):
+    """A server that answers 302 ends the pass, quietly, with nothing published."""
+    from urllib.error import HTTPError
+
+    def _redirect(req, timeout):
+        raise HTTPError(req.full_url, 302, "Found to somewhere else", HTTPMessage(), None)
+
+    monkeypatch.setattr(llm_repair, "_open", _redirect)
+    cfg = make_cfg(tmp_path, llm_base_url="http://h/v1")
+
+    out, report = repair_html("<p>text</p>", cfg)
+    assert out == "<p>text</p>"
+    assert (report.applied, report.skipped) == (0, 0)
 
 
 def test_happy_path_applies_edits(tmp_path, monkeypatch):
@@ -275,7 +324,7 @@ def test_repair_html_never_raises(tmp_path, monkeypatch):
     def _boom(req, timeout=None):
         raise RuntimeError("unexpected transport explosion")
 
-    monkeypatch.setattr(llm_repair, "urlopen", _boom)
+    monkeypatch.setattr(llm_repair, "_open", _boom)
     html = "<p>text</p>"
     out, report = repair_html(html, cfg)
     assert out == html
@@ -539,7 +588,7 @@ def test_repair_layout_never_raises_on_unexpected_failure(tmp_path, monkeypatch)
     def _boom(req, timeout=None):
         raise RuntimeError("unexpected transport explosion")
 
-    monkeypatch.setattr(llm_repair, "urlopen", _boom)
+    monkeypatch.setattr(llm_repair, "_open", _boom)
     out, entries = llm_repair.repair_layout(LAYOUT_HTML, tmp_path / "book.pdf", cfg)
     assert out == LAYOUT_HTML
     assert all(entry["applied"] == 0 for entry in entries)
