@@ -133,6 +133,31 @@ def test_build_epub_embeds_images_and_cover(tmp_path, png_factory):
 
 
 @requires_pandoc
+def test_media_paths_survive(tmp_path, png_factory):
+    """Assets end up at media/<basename> with every reference rewritten (parity §3)."""
+    ch = tmp_path / "ch"
+    ch.mkdir()
+    images = tmp_path / "img"
+    png_factory(images / "plate-01.jpg", 60, 80)
+    _write_chapter(ch / "chapter-00.html", "Plate", "Body.", img="plate-01.jpg")
+    out = tmp_path / "book.epub"
+    build_epub([ch / "chapter-00.html"], images, BookMeta("Plate", None, "en"), CSS, out)
+
+    z = zipfile.ZipFile(out)
+    names = z.namelist()
+    assert "media/plate-01.jpg" in names, names
+    # every XHTML spine file references the media/ path, nothing references the old name
+    spine = [n for n in names if n.endswith((".xhtml", ".html")) and "nav" not in n]
+    body = "".join(z.read(n).decode("utf-8", "replace") for n in spine)
+    assert "media/plate-01.jpg" in body
+    assert 'src="plate-01.jpg"' not in body and 'src="image' not in body
+    # manifest agrees — no dangling hrefs
+    opf = _opf(z)
+    assert 'href="media/plate-01.jpg"' in opf.replace("../", "")
+    assert 'properties="cover-image"' in opf
+
+
+@requires_pandoc
 def test_chinese_lang_and_toc_depth_reach_the_book(tmp_path):
     """``lang=zh`` is what makes a CJK book render with the right hyphenation."""
     ch = tmp_path / "ch"

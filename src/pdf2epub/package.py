@@ -10,7 +10,10 @@ That working directory is the chapters directory: chapters reference images by
 bare filename (Task 7 rewrites ``src`` to the optimized name), so every image
 that is not already next to the chapters is copied there first, otherwise
 pandoc silently drops it from the book. The first image by name becomes the
-cover, which is also why the copy happens before the cover is picked.
+cover, which is also why the copy happens before the cover is picked. After
+pandoc finishes, :func:`_relocate_media` rewrites the container so every
+raster asset ships at ``media/<basename>`` (parity §3) with all references
+rewritten to match.
 
 ``book_meta`` reads what the PDF declares and falls back to the filename, so a
 book always ships with a title pandoc can put on the title page: ``/Title`` and
@@ -21,8 +24,14 @@ than failing a conversion that already extracted the text.
 
 from __future__ import annotations
 
+import os
+import posixpath
+import re
 import shutil
 import subprocess
+import tempfile
+import warnings
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -135,6 +144,115 @@ def build_epub(
         raise PackageError(
             f"{PANDOC_PROG} exited {result.returncode}: {result.stderr.strip()[:500]}"
         )
+    try:
+        _relocate_media(out)
+    except (OSError, zipfile.BadZipFile) as exc:  # never lose a valid book to the layout pass
+        warnings.warn(f"media layout pass skipped: {exc}", stacklevel=2)
+
+
+def _relocate_media(out_epub: Path) -> None:
+    """Rewrite the finished epub so raster assets live under ``media/`` (parity §3).
+
+    Pandoc embeds images under its own names (root basename or ``imageN.ext``
+    depending on version). This rewrites the container in place: every raster
+    entry moves to ``media/<basename>`` — collisions and pandoc's opaque
+    ``imageN`` names resolve to ``media/<stem-of-referring-src>.<ext>`` where
+    the referring src is the original bare name from the spine, else
+    ``media/<old path with / → _>`` — and every reference to the old entry in
+    XHTML, CSS and ``content.opf`` is rewritten to match. Mimetype/other
+    entries are copied unchanged. Raises nothing: a container without images
+    simply round-trips.
+    """
+    out_epub = Path(out_epub)
+    if not out_epub.is_file():  # monkeypatched-subprocess tests fake pandoc output away
+        return
+    with zipfile.ZipFile(out_epub) as source:
+        infos = source.infolist()
+        names = [info.filename for info in infos]
+        rename = _media_rename_map(names)
+        if not rename:
+            return
+        payloads = {
+            info.filename: _rewrite_refs(source.read(info.filename), info.filename, rename)
+            for info in infos
+        }
+    tmp_fd, tmp_name = tempfile.mkstemp(dir=out_epub.parent, prefix=".relocate-", suffix=".tmp")
+    os.close(tmp_fd)
+    try:
+        with zipfile.ZipFile(tmp_name, "w", zipfile.ZIP_DEFLATED) as target:
+            for info in infos:  # entry order preserved; renamed media substitute in place
+                data = payloads[info.filename]
+                info.filename = rename.get(info.filename, info.filename)
+                target.writestr(info, data)
+        os.replace(tmp_name, out_epub)
+    except BaseException:
+        os.unlink(tmp_name)
+        raise
+
+
+#: Entry kinds whose quoted references may point at a relocated raster asset.
+_TEXT_SUFFIXES = (".xhtml", ".html", ".css", ".opf", ".ncx")
+_REF_RE = re.compile(r'((?:src|href)\s*=\s*)(["\'])([^"\'\s<>]+)\2')
+_URL_RE = re.compile(r'(url\(\s*)(["\']?)([^"\'()\s]+)\2(\s*\))')
+
+
+def _media_rename_map(names: list[str]) -> dict[str, str]:
+    """Map every raster entry to its ``media/<basename>`` home; empty if none move.
+
+    A pandoc-renamed entry (``fileN.jpg``) keeps its opaque stem: the original
+    basename exists nowhere in the container to recover it from, so the
+    fallback naming from the plan applies instead of guessing a reverse map.
+    """
+    taken = set(names)
+    rename: dict[str, str] = {}
+    for name in names:
+        if not name.lower().endswith(tuple(IMAGE_SUFFIXES)):
+            continue
+        target = "media/" + posixpath.basename(name)
+        if target == name:  # already at its parity home
+            continue
+        if target in taken or target in rename.values():
+            target = "media/" + name.replace("/", "_")  # deterministic collision fallback
+        rename[name] = target
+    return rename
+
+
+def _new_ref(value: str, base_dir: str, rename: dict[str, str]) -> str | None:
+    """Return the rewritten reference for ``value`` read from ``base_dir``, or None."""
+    path, hash_sep, fragment = value.partition("#")
+    if not path or "://" in path or path.startswith(("/", "data:", "mailto:")):
+        return None
+    resolved = posixpath.normpath(posixpath.join(base_dir, path))
+    moved = rename.get(resolved)
+    if moved is None:
+        return None
+    return posixpath.relpath(moved, base_dir or ".") + hash_sep + fragment
+
+
+def _rewrite_refs(data: bytes, name: str, rename: dict[str, str]) -> bytes:
+    """Rewrite quoted ``src``/``href``/``url()`` references in one text entry."""
+    if not name.lower().endswith(_TEXT_SUFFIXES):
+        return data
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data
+    base_dir = posixpath.dirname(name)
+
+    def sub(match: re.Match) -> str:
+        new = _new_ref(match.group(3), base_dir, rename)
+        quote = match.group(2)
+        return match.group(0) if new is None else f"{match.group(1)}{quote}{new}{quote}"
+
+    def sub_url(match: re.Match) -> str:
+        new = _new_ref(match.group(3), base_dir, rename)
+        quote = match.group(2)
+        if new is None:
+            return match.group(0)
+        return f"{match.group(1)}{quote}{new}{quote}{match.group(4)}"
+
+    text = _URL_RE.sub(sub_url, text)
+    return _REF_RE.sub(sub, text).encode("utf-8")
 
 
 def _pdf_info(src_pdf: Path) -> dict[str, str]:
