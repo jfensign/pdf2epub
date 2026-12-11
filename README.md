@@ -24,6 +24,7 @@ takes ~10–30 on CPU) you get in `pdf2epub/library/`:
 
 - `<slug>-<digest>.epub` — the converted book
 - `<slug>-<digest>.report.md` / `.report.json` — the conversion report
+- `<slug>-<digest>.metadata.json` — the metadata sidecar (see *CLI usage*)
 
 Failures land in `pdf2epub/quarantine/` with the same report pair, so a bad
 PDF never blocks the queue. The drop in `inbox/` stays there — quarantine
@@ -54,6 +55,40 @@ Two housekeeping notes:
 - The service runs in the foreground, so one-shot commands work alongside it:
   `docker compose exec pdf2epub pdf2epub convert /inbox/some.pdf` (paths are
   inside the container: `inbox/` is mounted at `/inbox`).
+
+## CLI usage
+
+The same binary runs one-shot: `pdf2epub convert <pdf-or-directory>` (in the
+image: `docker compose exec pdf2epub pdf2epub convert /inbox/some.pdf`; on the
+host: `pdf2epub convert some.pdf`). Configuration comes from the environment —
+the `PDF2EPUB_*` variables documented above apply to both `convert` and `serve`.
+On a host checkout without an installed console script, run it as
+`PYTHONPATH=src python3 -m pdf2epub.cli convert some.pdf` (the package ships no
+`__main__.py`).
+
+- **One book.** `pdf2epub convert some.pdf` prints the published EPUB path.
+  `-o book.epub` additionally copies it out; the original still lands in the
+  library.
+- **Excerpts.** `--start-page N` (1-based, inclusive) and `--max-pages M`
+  convert a page window; `--max-pages` on its own is a usage error.
+- **Metadata overrides.** `--title`, `--author` and `--lang` (e.g. `en`, `zh`)
+  replace what the classifier detected for this one run. CLI-only by design: no
+  `PDF2EPUB_*` equivalent, so an override can never leak into the watch service.
+- **Batch.** A directory converts every `*.pdf` in it, in sorted name order.
+  `-o` is rejected for batches (each book publishes under its own name). A file
+  that fails is reported `FAILED` and the rest of the batch continues; the exit
+  code is 1 if any book failed, 0 if all succeeded. Notes: the glob is
+  case-sensitive, so `SCAN.PDF` is skipped, and a page range applies to every
+  file in the batch. A path that is neither a file nor a directory reports no
+  PDFs found.
+
+**What lands in the library.** Every published book gets files with the same
+stem: the `.epub`, the `.report.md` / `.report.json` pair, and
+`<stem>.metadata.json` — the machine-readable sidecar with the detected profile,
+the gate result and, when the LLM pass ran, its `llm_repair` summary. Set
+`PDF2EPUB_EMIT_MD=1` for a `<stem>.md` as well: pandoc's GitHub-flavoured
+markdown of the book, a lossy convenience view — never the publication format.
+Quarantined books get only the report pair, next to the copy in `quarantine/`.
 
 ## GPU & platform support
 
