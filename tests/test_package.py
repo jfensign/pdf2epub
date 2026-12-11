@@ -13,6 +13,8 @@ Two kinds of test live here:
 
 from __future__ import annotations
 
+import posixpath
+import re
 import shutil
 import subprocess
 import zipfile
@@ -134,7 +136,13 @@ def test_build_epub_embeds_images_and_cover(tmp_path, png_factory):
 
 @requires_pandoc
 def test_media_paths_survive(tmp_path, png_factory):
-    """Assets end up at media/<basename> with every reference rewritten (parity §3)."""
+    """Every raster asset ships under media/ with all references rewritten (parity §3).
+
+    pandoc >= 3.7 renames embedded media to opaque ``fileN.ext``, so the parity
+    invariant asserted here is the *layout* (all raster entries under
+    ``media/``, spine and manifest pointing at them, no stale source paths),
+    not the survival of the original basename.
+    """
     ch = tmp_path / "ch"
     ch.mkdir()
     images = tmp_path / "img"
@@ -145,15 +153,26 @@ def test_media_paths_survive(tmp_path, png_factory):
 
     z = zipfile.ZipFile(out)
     names = z.namelist()
-    assert "media/plate-01.jpg" in names, names
-    # every XHTML spine file references the media/ path, nothing references the old name
+    media = [n for n in names if n.lower().endswith((".jpg", ".jpeg", ".png", ".gif", ".webp"))]
+    assert media, names
+    assert all(n.startswith("media/") for n in media), media
+    # every XHTML spine file references the shipped media path, never the source name
     spine = [n for n in names if n.endswith((".xhtml", ".html")) and "nav" not in n]
-    body = "".join(z.read(n).decode("utf-8", "replace") for n in spine)
-    assert "media/plate-01.jpg" in body
-    assert 'src="plate-01.jpg"' not in body and 'src="image' not in body
+    referenced: set[str] = set()
+    for entry_name in spine:
+        text = z.read(entry_name).decode("utf-8", "replace")
+        base = posixpath.dirname(entry_name)
+        for ref in re.findall(r'src="([^"#\s]+)"', text):
+            resolved = posixpath.normpath(posixpath.join(base, ref))
+            assert resolved in media, (entry_name, ref, media)
+            referenced.add(resolved)
+    assert referenced and referenced <= set(media), (sorted(referenced), sorted(media))
+    assert 'src="plate-01.jpg"' not in "".join(z.read(n).decode("utf-8", "replace") for n in spine)
+    assert 'src="image' not in "".join(z.read(n).decode("utf-8", "replace") for n in spine)
     # manifest agrees — no dangling hrefs
-    opf = _opf(z)
-    assert 'href="media/plate-01.jpg"' in opf.replace("../", "")
+    opf = _opf(z).replace("../", "")
+    for entry in media:
+        assert f'href="{entry}"' in opf, (entry, opf)
     assert 'properties="cover-image"' in opf
 
 
