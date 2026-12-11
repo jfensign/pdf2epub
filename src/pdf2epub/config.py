@@ -48,6 +48,9 @@ class Config:
     title_override: str | None = None
     author_override: str | None = None
     lang_override: str | None = None
+    # The .metadata.json sidecar always ships with a published book; the markdown
+    # one is opt-in (PDF2EPUB_EMIT_MD) because pandoc's GFM is a lossy view of the book.
+    emit_markdown: bool = False
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Config:
@@ -94,4 +97,5 @@ class Config:
             force_route=force_route,
             start_page_from=int(start_page_raw) if start_page_raw else None,
             max_pages_per_book=int(max_pages_raw) if max_pages_raw else None,
+            emit_markdown=env.get("PDF2EPUB_EMIT_MD", "").lower() in ("1", "true", "yes"),
         )

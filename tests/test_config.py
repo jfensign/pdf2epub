@@ -38,6 +38,13 @@ def test_env_overrides(tmp_path):
     assert cfg.device == "cuda"
 
 
+def test_emit_markdown_env(tmp_path):
+    """``PDF2EPUB_EMIT_MD`` opts into the markdown sidecar; the default is off."""
+    inbox = {"PDF2EPUB_INBOX": str(tmp_path / "i")}
+    assert Config.from_env(inbox).emit_markdown is False
+    assert Config.from_env({**inbox, "PDF2EPUB_EMIT_MD": "1"}).emit_markdown is True
+
+
 def test_overrides_are_cli_only(tmp_path, monkeypatch):
     """Metadata overrides are CLI-only: no ``PDF2EPUB_*`` env key may feed them."""
     monkeypatch.setenv("PDF2EPUB_TITLE", "noise")  # env must NOT feed overrides

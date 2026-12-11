@@ -1,6 +1,7 @@
 """Tests for the conversion pipeline (Task 13, spec §7.3, §7.4, §7.7)."""
 
 import json
+import shutil
 import zipfile
 from dataclasses import replace
 from pathlib import Path
@@ -12,7 +13,12 @@ from pdf2epub.extract import Intermediate, WorkerTimeout
 from pdf2epub.models import DocProfile, Lang, Route
 from pdf2epub.ocr_prepass import PrepassResult
 from pdf2epub.pipeline import convert_file, escalation, publish_name
+from pdf2epub.sidecars import MarkdownUnavailable
 from pdf2epub.validate import GateResult, GateUnavailable
+
+requires_pandoc = pytest.mark.skipif(
+    shutil.which("pandoc") is None, reason="pandoc not installed on PATH"
+)
 
 
 @pytest.fixture
@@ -349,11 +355,62 @@ def test_publish_leaves_no_temporary_file(tmp_cfg, make_text_pdf, monkeypatch):
     res = convert_file(src, tmp_cfg)
     assert res.ok and res.epub is not None
     assert not list(tmp_cfg.library.glob("*.epub.tmp"))
-    # epub + report.md + report.json and nothing else, from this job alone
+    # epub + report.md + report.json + metadata.json and nothing else, from this job alone
     assert sorted(p.name for p in tmp_cfg.library.iterdir()) == sorted(
-        [res.epub.name, f"{res.epub.stem}.report.md", f"{res.epub.stem}.report.json"]
+        [
+            res.epub.name,
+            f"{res.epub.stem}.report.md",
+            f"{res.epub.stem}.report.json",
+            f"{res.epub.stem}.metadata.json",
+        ]
     )
     assert res.epub.stat().st_size > 0
+
+
+@requires_pandoc
+def test_publish_writes_metadata_and_markdown_sidecars(
+    tmp_cfg, make_text_pdf, monkeypatch
+):
+    """``emit_markdown`` adds a readable .md beside the always-present metadata.json."""
+    src = tmp_cfg.inbox / "sidecars.pdf"
+    make_text_pdf(src, pages=2)
+    monkeypatch.setattr(pipeline, "run_worker", lambda *a, **k: stub_intermediate(a[-1]))
+    stub_happy_path(monkeypatch)
+    cfg = replace(tmp_cfg, emit_markdown=True)
+
+    res = convert_file(src, cfg)
+
+    assert res.ok and res.epub is not None
+    meta_path = cfg.library / f"{res.epub.stem}.metadata.json"
+    md_path = cfg.library / f"{res.epub.stem}.md"
+    payload = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert payload["profile"] == "text"
+    assert payload["gate_status"] == "ok"
+    assert payload["sha256"] and payload["llm_repair"] is None
+    assert md_path.read_text(encoding="utf-8").strip()
+    # Both sidecars are reported back, so the queue can log what actually shipped.
+    assert meta_path in res.reports and md_path in res.reports
+
+
+def test_markdown_sidecar_cannot_fail_a_conversion(tmp_cfg, make_text_pdf, monkeypatch):
+    """A markdown view is a bonus: losing it must not cost the reader the book."""
+    src = tmp_cfg.inbox / "nopandoc.pdf"
+    make_text_pdf(src, pages=2)
+    monkeypatch.setattr(pipeline, "run_worker", lambda *a, **k: stub_intermediate(a[-1]))
+    stub_happy_path(monkeypatch)
+
+    def unavailable(*_args, **_kwargs):
+        raise MarkdownUnavailable("pandoc is not installed")
+
+    monkeypatch.setattr(pipeline, "html_to_markdown", unavailable)
+    cfg = replace(tmp_cfg, emit_markdown=True)
+
+    res = convert_file(src, cfg)
+
+    assert res.ok and res.epub is not None
+    assert (cfg.library / f"{res.epub.stem}.metadata.json").exists()
+    # The job's own ``<stem>.report.md`` still ships; only the markdown sidecar is gone.
+    assert not (cfg.library / f"{res.epub.stem}.md").exists()
 
 
 def test_stale_scratch_is_cleared_before_the_build(
