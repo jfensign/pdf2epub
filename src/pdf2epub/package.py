@@ -24,6 +24,7 @@ than failing a conversion that already extracted the text.
 
 from __future__ import annotations
 
+import html
 import os
 import posixpath
 import re
@@ -148,6 +149,86 @@ def build_epub(
         _relocate_media(out)
     except (OSError, zipfile.BadZipFile) as exc:  # never lose a valid book to the layout pass
         warnings.warn(f"media layout pass skipped: {exc}", stacklevel=2)
+    try:
+        _ensure_nav_toc(out)
+    except (OSError, zipfile.BadZipFile) as exc:  # a bare <ol/> would fail the gate
+        warnings.warn(f"TOC fallback pass skipped: {exc}", stacklevel=2)
+
+
+#: The empty table-of-contents list pandoc emits when the book has no headings.
+_EMPTY_TOC_OL_RE = re.compile(r'(<nav\b[^>]*epub:type="toc"[^>]*>.*?)(<ol\b[^>]*/>|<ol\b[^>]*>\s*</ol>)', re.DOTALL)
+_DC_TITLE_RE = re.compile(r"<dc:title[^>]*>(.*?)</dc:title>", re.DOTALL)
+_ITEM_RE = re.compile(r'<item\b[^>]*?id="([^"]+)"[^>]*?href="([^"]+)"[^>]*/?>')
+_ITEMREF_RE = re.compile(r'<itemref\b[^>]*idref="([^"]+)"')
+_NAVISH_HREF_RE = re.compile(r"(?:^|/)nav\.x?html$|\.ncx$", re.IGNORECASE)
+
+
+def _ensure_nav_toc(out_epub: Path) -> None:
+    """Give an empty TOC nav one entry so EPUBCheck accepts the book.
+
+    Pandoc renders ``<ol class="toc" />`` when the source HTML has no
+    headings, which fails the gate (RSC-005: ``element "ol" incomplete;
+    missing required element "li"``) and quarantines every heading-less PDF.
+    Inserts one ``<li>`` linking the first spine document, labelled with the
+    book title. Only fires when the toc ``<ol>`` is empty; a container
+    without a nav file round-trips untouched.
+    """
+    out_epub = Path(out_epub)
+    if not out_epub.is_file():  # monkeypatched-subprocess tests fake pandoc output away
+        return
+    with zipfile.ZipFile(out_epub) as source:
+        infos = source.infolist()
+        names = [info.filename for info in infos]
+        nav_name = next((n for n in names if n.lower().endswith("nav.xhtml")), None)
+        opf_name = next((n for n in names if n.lower().endswith(".opf")), None)
+        if nav_name is None or opf_name is None:
+            return
+        nav = source.read(nav_name).decode("utf-8", "replace")
+        match = _EMPTY_TOC_OL_RE.search(nav)
+        if match is None:
+            return
+        opf = source.read(opf_name).decode("utf-8", "replace")
+        href = _first_spine_href(opf)
+        if href is None:
+            return
+        title = _DC_TITLE_RE.search(opf)
+        label = html.escape(html.unescape(title.group(1)).strip() or "Contents") if title else "Contents"
+        base = posixpath.dirname(opf_name)
+        rel = posixpath.relpath(posixpath.normpath(posixpath.join(base, href)), posixpath.dirname(nav_name) or "")
+        # Replace the empty <ol> wholesale with a populated one: dropping the
+        # <ol> and leaving a bare <li> inside <nav> is its own RSC-005 error.
+        attrs = re.match(r"<ol\b([^>]*?)\s*/?>", match.group(2))
+        fixed = (
+            nav[: match.end(1)]
+            + f"<ol{attrs.group(1) if attrs else ''}><li><a href=\"{rel}\">{label}</a></li></ol>"
+            + nav[match.end(2) :]
+        )
+        payloads = {info.filename: source.read(info.filename) for info in infos}
+        payloads[nav_name] = fixed.encode("utf-8")
+    tmp_fd, tmp_name = tempfile.mkstemp(dir=out_epub.parent, prefix=".navtoc-", suffix=".tmp")
+    os.close(tmp_fd)
+    try:
+        with zipfile.ZipFile(tmp_name, "w", zipfile.ZIP_DEFLATED) as target:
+            for info in infos:  # entry order preserved
+                target.writestr(info, payloads[info.filename])
+        os.replace(tmp_name, out_epub)
+    except BaseException:
+        os.unlink(tmp_name)
+        raise
+
+
+def _first_spine_href(opf: str) -> str | None:
+    """Href of the first spine document that is real content, not nav or ncx.
+
+    Pandoc marks the nav item with ``properties="nav"``, so id-based matching
+    alone is not enough: the nav itself has to be skipped by href.
+    """
+    items = dict(_ITEM_RE.findall(opf))
+    for idref in _ITEMREF_RE.findall(opf):
+        href = items.get(idref)
+        if href and not _NAVISH_HREF_RE.search(href):
+            return href
+    return None
 
 
 def _relocate_media(out_epub: Path) -> None:
