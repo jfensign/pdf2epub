@@ -38,6 +38,14 @@ ARG TORCH_INDEX=https://download.pytorch.org/whl/cu126
 RUN python3 -m pip install --no-cache-dir --break-system-packages \
     $( [ -n "$TORCH_INDEX" ] && printf -- '--extra-index-url %s' "$TORCH_INDEX" ) ".[extract]"
 
+# rapidocr ships its OCR weights inside the wheel (dist-packages/rapidocr/
+# models/*.pth) with mode 0644; the runtime user (USER below) is not root and
+# could not read them, so every OCR escalation died on
+# "[Errno 13] Permission denied: .../PP-OCRv6_det_small.pth" and the book was
+# quarantined. Make the package's data dirs world-readable; pip writes them
+# only here, so the widening is limited to bundled model data.
+RUN chmod -R a+rX /usr/local/lib/python3.12/dist-packages/rapidocr
+
 # EPUBCheck from the official release, not COPYed from the gitignored host tools/:
 # the jar's MANIFEST Class-Path requires its sibling lib/*.jar, so both are
 # unpacked and /opt/epubcheck/epubcheck.jar + /opt/epubcheck/lib/*.jar are kept.

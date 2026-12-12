@@ -644,3 +644,58 @@ def test_repeated_heading_text_stays_unique(tmp_path):
     assert not {i for i in ids if ids.count(i) > 1}
     nav = zipfile.ZipFile(out).read(next(n for n in z_names(out) if "nav" in n)).decode("utf-8")
     assert "introduction-2" in nav
+
+
+@requires_pandoc
+def test_bare_www_anchor_does_not_become_a_spine_resource(tmp_path):
+    """Regression: a printed publisher URL failed the gate as RSC-007.
+
+    epubcheck: ERROR(RSC-007) Referenced resource
+    "EPUB/text/www.continuumbooks.com" could not be found in the EPUB —
+    docling exported the colophon's plain-text URL as an anchor and pandoc
+    copied the schemeless href verbatim, so epubcheck resolved it against
+    the package. build_epub demotes bare ``www.`` anchors to text.
+    """
+    ch = tmp_path / "ch"
+    ch.mkdir()
+    (ch / "chapter-00.html").write_text(
+        "<html><body><h2>Colophon</h2><p>"
+        '<a href="www.continuumbooks.com">www.continuumbooks.com</a>'
+        " First published in France, 1981.</p></body></html>",
+        encoding="utf-8",
+    )
+    out = tmp_path / "book.epub"
+    build_epub(sorted(ch.glob("chapter-*.html")), ch, BookMeta("Sensation", None, "en"), CSS, out)
+    with zipfile.ZipFile(out) as book:
+        texts = "".join(
+            book.read(name).decode("utf-8", "replace")
+            for name in book.namelist()
+            if name.endswith((".xhtml", ".html"))
+        )
+    assert "continuumbooks.com" in texts  # the text survives...
+    # ...but no quoted href or src anywhere still names it
+    refs = re.findall(r'(?:href|src)\s*=\s*["\']([^"\']*)["\']', texts)
+    assert not [r for r in refs if "continuumbooks" in r]
+    assert "First published" in texts  # rest of the paragraph intact
+
+
+@requires_pandoc
+def test_http_anchor_stays_a_link(tmp_path):
+    """A scheme-bearing href is a legal external reference: left alone."""
+    ch = tmp_path / "ch"
+    ch.mkdir()
+    (ch / "chapter-00.html").write_text(
+        '<html><body><h2>Links</h2><p><a href="https://example.com/x">x</a>'
+        ' <a href="http://example.org">o</a></p></body></html>',
+        encoding="utf-8",
+    )
+    out = tmp_path / "book.epub"
+    build_epub(sorted(ch.glob("chapter-*.html")), ch, BookMeta("Links", None, "en"), CSS, out)
+    with zipfile.ZipFile(out) as book:
+        texts = "".join(
+            book.read(name).decode("utf-8", "replace")
+            for name in book.namelist()
+            if name.endswith((".xhtml", ".html"))
+        )
+    assert 'href="https://example.com/x"' in texts
+    assert 'href="http://example.org"' in texts

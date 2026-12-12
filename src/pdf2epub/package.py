@@ -115,6 +115,7 @@ def build_epub(
     out.parent.mkdir(parents=True, exist_ok=True)
     _scrub_control_chars(chapter_files)
     _dedupe_heading_slugs(chapter_files, meta.title)
+    _neutralize_external_hrefs(chapter_files)
     _stage_images(images_dir, cwd)
     _stage_css(css_path, cwd)
     command = [
@@ -241,6 +242,44 @@ def _scrub_control_chars(chapter_files: list[Path]) -> None:
         except OSError:  # pandoc will report an unreadable chapter itself
             continue
         cleaned = scrub_control_chars(html_text)
+        if cleaned != html_text:
+            path.write_text(cleaned, encoding="utf-8")
+
+
+_EXTERNAL_HREF_RE = re.compile(
+    r'<a\b[^>]*?\bhref=(["\'])([^"\']*)\1[^>]*>(.*?)</a>',
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _demote_external_anchor(match: re.Match) -> str:
+    url = match.group(2)
+    # A scheme-bearing href is a legal external reference in EPUB 3.
+    if not url.lower().startswith("www."):
+        return match.group(0)
+    return f'<span class="external">{match.group(3)}</span>'
+
+
+def _neutralize_external_hrefs(chapter_files: list[Path]) -> None:
+    """Demote schemeless ``www.`` anchors in the chapters to plain text.
+
+    A URL printed as plain text in a page (publisher colophons like
+    ``www.continuumbooks.com``) survives extraction as ``<a href=...>``, and
+    pandoc copies such an href verbatim into the spine XHTML, where epubcheck
+    resolves it against the package: Referenced resource
+    "EPUB/text/www.continuumbooks.com" could not be found (RSC-007) — one
+    bare-domain link failed the whole Deleuze book. A scheme-bearing href is a
+    legal external reference, so only the schemeless ``www.`` form is demoted;
+    the whole anchor is replaced (keeping its inner content), never just the
+    opening tag, or the leftover ``</a>`` would break the XHTML. Rewrites a
+    chapter in place only when it matched.
+    """
+    for path in chapter_files:
+        try:
+            html_text = path.read_text(encoding="utf-8")
+        except OSError:  # pandoc will report an unreadable chapter itself
+            continue
+        cleaned = _EXTERNAL_HREF_RE.sub(_demote_external_anchor, html_text)
         if cleaned != html_text:
             path.write_text(cleaned, encoding="utf-8")
 
