@@ -128,6 +128,10 @@ def build_epub(
         "html",
         "-t",
         "epub3",
+        # pandoc resolves relative media against $PWD, not --input-file's dir,
+        # so staged images under an 'images/' prefix are only found if the
+        # chapter dir is on the resource path (E2E: RSC-007 dangling refs).
+        f"--resource-path={cwd}{os.pathsep}{cwd / '.'}",
         "--toc",
         f"--toc-depth={TOC_DEPTH}",
         "--css",
@@ -537,13 +541,21 @@ def _text(value: object) -> str:
 
 
 def _stage_images(images_dir: Path, cwd: Path) -> None:
-    """Copy images from ``images_dir`` into ``cwd`` so relative ``src`` resolves."""
+    """Copy images from ``images_dir`` into ``cwd`` so relative ``src`` resolves.
+
+    Chapters reference images either bare (Task 7's ``apply_manifest``) or with
+    the extraction's ``images/`` prefix, so each optimized image is staged both
+    at the chapter-dir root and under ``images/``.
+    """
     if not images_dir.is_dir():
         return
     for source in sorted(images_dir.iterdir()):
-        target = cwd / source.name
-        if source.suffix.lower() in IMAGE_SUFFIXES and source.is_file() and not target.exists():
-            shutil.copy2(source, target)
+        if not (source.suffix.lower() in IMAGE_SUFFIXES and source.is_file()):
+            continue
+        for target in (cwd / source.name, cwd / "images" / source.name):
+            if not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
 
 
 def _stage_css(css_path: Path, cwd: Path) -> None:

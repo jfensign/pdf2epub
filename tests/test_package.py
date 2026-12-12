@@ -13,6 +13,7 @@ Two kinds of test live here:
 
 from __future__ import annotations
 
+import os
 import posixpath
 import re
 import shutil
@@ -132,6 +133,35 @@ def test_build_epub_embeds_images_and_cover(tmp_path, png_factory):
     opf = _opf(z)
     assert "<dc:creator" in opf and "Ann" in opf
     assert 'properties="cover-image"' in opf  # manifest entry pandoc ≥ 3.1 uses for the cover
+
+
+@requires_pandoc
+def test_prefixed_image_refs_embed_and_relocate(tmp_path, png_factory):
+    """Extraction-style ``src="images/x.png""`` refs embed and relocate (E2E RSC-007).
+
+    The splitter keeps docling's ``images/`` prefix, so pandoc must find the
+    staged image through the resource path and the media layout pass must
+    rewrite the prefixed reference into the shipped ``media/`` entry.
+    """
+    ch = tmp_path / "ch"
+    ch.mkdir()
+    images = tmp_path / "img"
+    png_factory(images / "plate-01.png", 60, 80)
+    _write_chapter(ch / "chapter-00.html", "Plate", "Body.", img="images/plate-01.png")
+    out = tmp_path / "book.epub"
+    build_epub([ch / "chapter-00.html"], images, BookMeta("Plate", None, "en"), CSS, out)
+
+    z = zipfile.ZipFile(out)
+    names = z.namelist()
+    media = [n for n in names if n.lower().endswith(('.jpg', '.jpeg', '.png'))]
+    assert media, names
+    spine_text = "".join(
+        z.read(n).decode("utf-8", "replace")
+        for n in names
+        if n.endswith((".xhtml", ".html")) and "nav" not in n
+    )
+    assert "images/plate-01.png" not in spine_text  # prefixed ref rewritten, not left dangling
+    assert any("plate-01" in n or "media/" in n for n in media)
 
 
 @requires_pandoc
@@ -324,6 +354,7 @@ def test_command_construction(tmp_path, monkeypatch, png_factory):
         "-o", str(out),
         "-f", "html",
         "-t", "epub3",
+        f"--resource-path={ch}{os.pathsep}{ch / '.'}",
         "--toc",
         "--toc-depth=2",
         "--css", "reader.css",
