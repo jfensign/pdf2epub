@@ -153,7 +153,7 @@ def build_epub(
         command += ["--epub-cover-image", str(staged)]
     else:
         cover = _cover_image(cwd, _referenced_images(chapter_files))
-        if cover is not None:
+        if cover is not None and _looks_like_cover(cover):
             command += ["--epub-cover-image", str(cover)]
     try:
         result = subprocess.run(command, cwd=cwd, check=False, capture_output=True, text=True)
@@ -596,6 +596,23 @@ def _referenced_images(chapter_files: list[Path]) -> frozenset[str]:
             if value.lower().endswith(tuple(IMAGE_SUFFIXES)):
                 referenced.add(posixpath.basename(urllib.parse.unquote(value)))
     return frozenset(referenced)
+
+
+def _looks_like_cover(path: Path) -> bool:
+    """Gate the figure fallback: a cover must have cover-sized ink.
+
+    The first-referenced-image heuristic happily picks a 52x52 publisher logo
+    (observed on the Bull book), which reads as a broken cover on every
+    device. An absent cover beats a wrong one: return ``False`` for rasters
+    whose long side is under 300 px, and for unreadable files.
+    """
+    try:
+        from PIL import Image
+
+        with Image.open(path) as im:
+            return max(im.size) >= 300
+    except Exception:  # noqa: BLE001 - unreadable candidate: no cover, not a crash
+        return False
 
 
 def _cover_image(cwd: Path, referenced: frozenset[str] = frozenset()) -> Path | None:

@@ -118,8 +118,8 @@ def test_build_epub_embeds_images_and_cover(tmp_path, png_factory):
     ch = tmp_path / "ch"
     ch.mkdir()
     images = tmp_path / "work" / "images"
-    png_factory(images / "plate-01.jpg", 60, 80)
-    png_factory(images / "plate-02.jpg", 60, 80)
+    png_factory(images / "plate-01.jpg", 400, 520)
+    png_factory(images / "plate-02.jpg", 400, 520)
     _write_chapter(ch / "chapter-00.html", "Plates", "Body text.", img="plate-01.jpg")
 
     out = tmp_path / "book.epub"
@@ -146,7 +146,7 @@ def test_prefixed_image_refs_embed_and_relocate(tmp_path, png_factory):
     ch = tmp_path / "ch"
     ch.mkdir()
     images = tmp_path / "img"
-    png_factory(images / "plate-01.png", 60, 80)
+    png_factory(images / "plate-01.png", 400, 520)
     _write_chapter(ch / "chapter-00.html", "Plate", "Body.", img="images/plate-01.png")
     out = tmp_path / "book.epub"
     build_epub([ch / "chapter-00.html"], images, BookMeta("Plate", None, "en"), CSS, out)
@@ -176,7 +176,7 @@ def test_media_paths_survive(tmp_path, png_factory):
     ch = tmp_path / "ch"
     ch.mkdir()
     images = tmp_path / "img"
-    png_factory(images / "plate-01.jpg", 60, 80)
+    png_factory(images / "plate-01.jpg", 400, 520)
     _write_chapter(ch / "chapter-00.html", "Plate", "Body.", img="plate-01.jpg")
     out = tmp_path / "book.epub"
     build_epub([ch / "chapter-00.html"], images, BookMeta("Plate", None, "en"), CSS, out)
@@ -339,7 +339,7 @@ def test_command_construction(tmp_path, monkeypatch, png_factory):
     _write_chapter(ch / "chapter-00.html", "A", "First body text.")
     _write_chapter(ch / "chapter-01.html", "B", "Second body text.")
     images = tmp_path / "images"
-    png_factory(images / "cover.jpg", 60, 80)
+    png_factory(images / "cover.jpg", 400, 520)
     out = tmp_path / "out" / "book.epub"  # parent does not exist yet
     seen: dict = {}
     monkeypatch.setattr(subprocess, "run", _fake_run_factory(seen))
@@ -391,8 +391,8 @@ def test_cover_is_first_sorted_supported_image(tmp_path, monkeypatch, png_factor
     ch = tmp_path / "ch"
     ch.mkdir()
     images = tmp_path / "images"
-    png_factory(images / "zeta.png", 60, 80)
-    png_factory(images / "beta.png", 60, 80)
+    png_factory(images / "zeta.png", 400, 520)
+    png_factory(images / "beta.png", 400, 520)
     (images / "notes.txt").write_text("not an image", encoding="utf-8")
     _write_chapter(ch / "chapter-00.html", "A", "Body.")
     seen: dict = {}
@@ -417,8 +417,8 @@ def test_cover_prefers_referenced_image_over_unreferenced(tmp_path, monkeypatch,
     """
     ch = tmp_path / "ch"
     images = tmp_path / "images"
-    png_factory(images / "alpha.png", 60, 80)  # never referenced by any chapter
-    png_factory(images / "beta.png", 60, 80)  # referenced -> canonical cover
+    png_factory(images / "alpha.png", 400, 520)  # never referenced by any chapter
+    png_factory(images / "beta.png", 400, 520)  # referenced -> canonical cover
     _write_chapter(ch / "chapter-00.html", "A", "Body.", img="images/beta.png")
     seen: dict = {}
     monkeypatch.setattr(subprocess, "run", _fake_run_factory(seen))
@@ -434,8 +434,8 @@ def test_cover_falls_back_to_first_image_when_none_referenced(tmp_path, monkeypa
     """Heading-less, image-less chapters keep the old first-image cover behaviour."""
     ch = tmp_path / "ch"
     images = tmp_path / "images"
-    png_factory(images / "zeta.png", 60, 80)
-    png_factory(images / "beta.png", 60, 80)
+    png_factory(images / "zeta.png", 400, 520)
+    png_factory(images / "beta.png", 400, 520)
     _write_chapter(ch / "chapter-00.html", "A", "Body.")
     seen: dict = {}
     monkeypatch.setattr(subprocess, "run", _fake_run_factory(seen))
@@ -445,6 +445,27 @@ def test_cover_falls_back_to_first_image_when_none_referenced(tmp_path, monkeypa
 
     c = seen["cmd"]
     assert c[c.index("--epub-cover-image") + 1] == str(ch / "beta.png")
+
+
+def test_tiny_images_are_never_used_as_cover(tmp_path, monkeypatch, png_factory):
+    """A publisher logo must not masquerade as the book cover.
+
+    Regression for the Bull book: page 1 has no cover art, and the
+    first-referenced-image fallback picked a 52x52 logo. Below the size gate
+    the fallback yields no cover at all, which beats a wrong one.
+    """
+    ch = tmp_path / "ch"
+    ch.mkdir()
+    images = tmp_path / "images"
+    png_factory(images / "logo.png", 52, 52)
+    _write_chapter(ch / "chapter-00.html", "A", "Body.", img="logo.png")
+    seen: dict = {}
+    monkeypatch.setattr(subprocess, "run", _fake_run_factory(seen))
+
+    build_epub([ch / "chapter-00.html"], images, BookMeta("T", None, "en"), CSS,
+               tmp_path / "book.epub")
+
+    assert "--epub-cover-image" not in seen["cmd"]
 
 
 def test_relative_output_becomes_absolute(tmp_path, monkeypatch):
