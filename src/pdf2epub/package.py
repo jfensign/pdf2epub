@@ -113,6 +113,7 @@ def build_epub(
     cwd = chapter_files[0].parent
     out = Path(out_epub).absolute()  # pandoc runs in ``cwd``, so the output must not be relative
     out.parent.mkdir(parents=True, exist_ok=True)
+    _scrub_control_chars(chapter_files)
     _dedupe_heading_slugs(chapter_files, meta.title)
     _stage_images(images_dir, cwd)
     _stage_css(css_path, cwd)
@@ -222,6 +223,26 @@ def _claim_slug(slug: str, taken: set[str]) -> str:
         candidate = f"{slug}-{counter}"
     taken.add(candidate)
     return candidate
+
+
+def _scrub_control_chars(chapter_files: list[Path]) -> None:
+    """Strip XML-illegal codepoints from the chapters pandoc is about to read.
+
+    The extraction worker already scrubs its export (``worker.scrub_control_
+    chars``); this is the package-boundary backstop, because pandoc copies
+    such codepoints into its XHTML verbatim and one \x03 then costs the whole
+    book a FATAL(RSC-016). Rewrites a chapter in place only when it is dirty.
+    """
+    from pdf2epub.worker import scrub_control_chars
+
+    for path in chapter_files:
+        try:
+            html_text = path.read_text(encoding="utf-8")
+        except OSError:  # pandoc will report an unreadable chapter itself
+            continue
+        cleaned = scrub_control_chars(html_text)
+        if cleaned != html_text:
+            path.write_text(cleaned, encoding="utf-8")
 
 
 def _dedupe_heading_slugs(chapter_files: list[Path], title: str) -> None:
