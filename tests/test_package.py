@@ -542,3 +542,81 @@ def test_lang_override_reaches_the_book(cfg, make_scan_pdf, profile_stub, tmp_pa
         if n.endswith((".xhtml", ".html"))
     )
     assert 'xml:lang="de"' in docs
+
+
+def _all_ids(epub: Path) -> list[str]:
+    ids: list[str] = []
+    with zipfile.ZipFile(epub) as archive:
+        for name in archive.namelist():
+            if name.endswith(".xhtml"):
+                ids += re.findall(r'id="([^"]+)"', archive.read(name).decode("utf-8"))
+    return ids
+
+
+def _chapters_with_frontmatter(ch: Path) -> list[Path]:
+    """Front matter with no heading, then a page header repeating the book title.
+
+    Mirrors the Hanegraaff book: pandoc wraps the heading-less front matter in
+    a section whose id is the book title slug, which then collides with the
+    slug of the repeated header.
+    """
+    ch.mkdir(parents=True, exist_ok=True)
+    front = ch / "chapter-00.html"
+    front.write_text(
+        "<html><body><div><p>Publisher's blurb with no heading.</p></div></body></html>",
+        encoding="utf-8",
+    )
+    body = ch / "chapter-01.html"
+    body.write_text(
+        "<html><body><div class=\"page\"><h2>ESOTERICISM AND THE ACADEMY</h2>"
+        "<p>Chapter text.</p></div></body></html>",
+        encoding="utf-8",
+    )
+    return [front, body]
+
+
+@requires_pandoc
+def test_heading_repeating_book_title_does_not_duplicate_ids(tmp_path):
+    """Regression: a page header equal to the title duplicated an id and failed the gate.
+
+    epubcheck: RSC-005 Duplicate ID "esotericism-and-the-academy".
+    """
+    ch = tmp_path / "ch"
+    chapters = _chapters_with_frontmatter(ch)
+    out = tmp_path / "book.epub"
+    build_epub(chapters, ch, BookMeta("Esotericism and the Academy", None, "en"), CSS, out)
+    ids = _all_ids(out)
+    dupes = {i for i in ids if ids.count(i) > 1}
+    assert not dupes, f"duplicate ids: {sorted(dupes)}"
+
+
+@requires_pandoc
+def test_explicit_heading_id_survives_packaging(tmp_path):
+    ch = tmp_path / "ch"
+    ch.mkdir()
+    _write_chapter(ch / "chapter-00.html", "Plain", "Text.")
+    (ch / "chapter-01.html").write_text(
+        '<html><body><h2 id="part-two">Part Two</h2><p>More.</p></body></html>',
+        encoding="utf-8",
+    )
+    out = tmp_path / "book.epub"
+    build_epub(sorted(ch.glob("chapter-*.html")), ch, BookMeta("Ids", None, "en"), CSS, out)
+    assert "part-two" in _all_ids(out)
+
+
+@requires_pandoc
+def test_repeated_heading_text_stays_unique(tmp_path):
+    """Pandoc's own -1 uniquifier keeps the nav links working."""
+    ch = tmp_path / "ch"
+    ch.mkdir()
+    for i, name in enumerate(("chapter-00.html", "chapter-01.html", "chapter-02.html")):
+        (ch / name).write_text(
+            f"<html><body><h2>Introduction</h2><p>Slice {i}.</p></body></html>",
+            encoding="utf-8",
+        )
+    out = tmp_path / "book.epub"
+    build_epub(sorted(ch.glob("chapter-*.html")), ch, BookMeta("Repeated", None, "en"), CSS, out)
+    ids = _all_ids(out)
+    assert not {i for i in ids if ids.count(i) > 1}
+    nav = zipfile.ZipFile(out).read(next(n for n in z_names(out) if "nav" in n)).decode("utf-8")
+    assert "introduction-2" in nav

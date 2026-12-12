@@ -31,6 +31,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import unicodedata
 import warnings
 import zipfile
 from dataclasses import dataclass
@@ -112,6 +113,7 @@ def build_epub(
     cwd = chapter_files[0].parent
     out = Path(out_epub).absolute()  # pandoc runs in ``cwd``, so the output must not be relative
     out.parent.mkdir(parents=True, exist_ok=True)
+    _dedupe_heading_slugs(chapter_files, meta.title)
     _stage_images(images_dir, cwd)
     _stage_css(css_path, cwd)
     command = [
@@ -153,6 +155,123 @@ def build_epub(
         _ensure_nav_toc(out)
     except (OSError, zipfile.BadZipFile) as exc:  # a bare <ol/> would fail the gate
         warnings.warn(f"TOC fallback pass skipped: {exc}", stacklevel=2)
+
+
+def _pandoc_slug(text: str) -> str:
+    """Approximate pandoc's autoIdentifier: ASCII words joined by hyphens.
+
+    Non-ASCII letters are dropped here, so a heading that slugs to the empty
+    string is left to pandoc's own fallback rather than renamed by us.
+    """
+    words = re.findall(r"[a-z0-9_\-]+", unicodedata.normalize("NFKD", text).casefold())
+    return "-".join(words).strip("-")
+
+
+#: One heading, capturing its attributes and inner HTML.
+_HEADING_TAG_RE = re.compile(
+    r"""<h([1-6])\b((?:[^>"']|"[^"]*"|'[^']*')*)>(.*?)</h\1>""",
+    re.IGNORECASE | re.DOTALL,
+)
+
+#: An ``id`` attribute inside a heading's tag.
+_HEADING_ID_ATTR_RE = r'\bid=\s*(?:"([^"]*)"|\'([^\']*)\')'
+
+
+def _heading_slugs(html_text: str) -> list[tuple[int, str, bool]]:
+    """Return ``(start, slug, has_explicit_id)`` for every heading, in order.
+
+    The offset is the position of the ``<hN`` tag so a caller can splice an
+    ``id`` attribute into it. Slug computation mirrors :func:`_pandoc_slug`.
+    """
+    found: list[tuple[int, str, bool]] = []
+    for match in _HEADING_TAG_RE.finditer(html_text):
+        attrs, inner = match.group(2), match.group(3)
+        explicit = re.search(_HEADING_ID_ATTR_RE, attrs, re.IGNORECASE)
+        if explicit:
+            value = explicit.group(1) or explicit.group(2) or ""
+            found.append((match.start(), value.lower(), True))
+        else:
+            text = html.unescape(re.sub(r"<[^>]+>", " ", inner))
+            found.append((match.start(), _pandoc_slug(text), False))
+    return found
+
+
+def _collision_slugs(all_slugs: list[list[tuple[int, str, bool]]], title_slug: str) -> set[str]:
+    """Slug classes pandoc would ship twice, per :func:`_dedupe_heading_slugs`."""
+    explicit: set[str] = set()
+    text_counts: dict[str, int] = {}
+    for slugs in all_slugs:
+        for _, slug, is_explicit in slugs:
+            if is_explicit:
+                explicit.add(slug)
+            elif slug:
+                text_counts[slug] = text_counts.get(slug, 0) + 1
+    return {
+        slug
+        for slug, count in text_counts.items()
+        if slug == title_slug or slug in explicit or count > 1
+    }
+
+
+def _claim_slug(slug: str, taken: set[str]) -> str:
+    """Return ``slug`` suffixed until unseen, registering the winner in ``taken``."""
+    candidate = slug
+    counter = 0
+    while candidate in taken:
+        counter += 1
+        candidate = f"{slug}-{counter}"
+    taken.add(candidate)
+    return candidate
+
+
+def _dedupe_heading_slugs(chapter_files: list[Path], title: str) -> None:
+    """Give every heading whose slug collides an explicit unique ``id``.
+
+    Pandoc derives a section's ``id`` from the heading *text*, and it copies
+    any explicit ``id`` verbatim without the ``-1`` uniquifier. When input's
+    first content precedes any heading (front matter), pandoc also synthesises
+    a wrapper section whose ``id`` is the slug of the book title metadata. A
+    page header repeating the title (a running head the extractor kept as a
+    heading) then produced two identical ids and epubcheck rejected the book
+    (RSC-005: Duplicate ID). Claiming a colliding slug with an explicit ``id``
+    before pandoc runs removes the synthesis collision; other duplicates
+    (the same slug in two headings, or a text slug equal to an explicit id)
+    ship unique ids because claiming the first occurrence excludes it from
+    pandoc's ``-1`` renaming, which then renames only the later ones.
+    """
+    title_slug = _pandoc_slug(title)
+    all_slugs: list[list[tuple[int, str, bool]]] = []
+    texts: list[str] = []
+    for path in chapter_files:
+        try:
+            html_text = path.read_text(encoding="utf-8")
+        except OSError:  # a chapter pandoc cannot read is pandoc's problem to report
+            html_text = ""
+        texts.append(html_text)
+        all_slugs.append(_heading_slugs(html_text) if html_text else [])
+
+    collisions = _collision_slugs(all_slugs, title_slug)
+    if not collisions:
+        return
+
+    explicit_ids = {slug for slugs in all_slugs for _, slug, e in slugs if e}
+    taken = explicit_ids | ({title_slug} if title_slug else set())
+    for path, html_text, slugs in zip(chapter_files, texts, all_slugs):
+        if not html_text:
+            continue
+        claimed: set[str] = set()
+        inserts: list[tuple[int, str]] = []
+        for offset, slug, is_explicit in slugs:
+            if is_explicit or not slug or slug not in collisions or slug in claimed:
+                continue
+            claimed.add(slug)
+            inserts.append((offset, _claim_slug(slug, taken)))
+        if not inserts:
+            continue
+        for offset, candidate in reversed(inserts):
+            tag_end = html_text.index(">", offset)
+            html_text = html_text[:tag_end] + f' id="{candidate}"' + html_text[tag_end:]
+        path.write_text(html_text, encoding="utf-8")
 
 
 #: The empty table-of-contents list pandoc emits when the book has no headings.
