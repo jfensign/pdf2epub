@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from pdf2epub.models import Job, JobState
@@ -208,7 +208,7 @@ class Queue:
         try:
             return int(
                 datetime.strptime(sqlite_text, "%Y-%m-%d %H:%M:%S").replace(
-                    tzinfo=timezone.utc
+                    tzinfo=UTC
                 ).timestamp()
             )
         except ValueError:
