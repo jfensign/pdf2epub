@@ -308,7 +308,7 @@ def test_resolve_device_prefers_cuda_then_mps(monkeypatch):
     assert worker.resolve_device("auto") == "mps"
 
 
-def _install_fake_docling(monkeypatch, *, with_do_layout):
+def _install_fake_docling(monkeypatch, *, with_do_layout, with_picture_images=True):
     """Register just enough fake docling modules for ``worker.pipeline_options``."""
 
     class AcceleratorOptions:
@@ -321,6 +321,9 @@ def _install_fake_docling(monkeypatch, *, with_do_layout):
             self.accelerator_options = AcceleratorOptions(device="cpu")
             if with_do_layout:
                 self.do_layout = True
+            if with_picture_images:
+                # docling >= 2.x: field exists and defaults to dropping bitmaps.
+                self.generate_picture_images = False
 
     def module(name, **attrs):
         mod = types.ModuleType(name)
@@ -379,6 +382,18 @@ def test_pipeline_options_sets_do_layout_only_when_supported(monkeypatch):
     assert layout_option(Route.TEXT) is False
     _install_fake_docling(monkeypatch, with_do_layout=False)
     assert layout_option(Route.LAYOUT) is None
+
+
+def test_pipeline_options_enable_picture_images_when_supported(monkeypatch):
+    _install_fake_docling(monkeypatch, with_do_layout=False)
+    opts = worker.pipeline_options(Route.TEXT, False, "cpu")
+    assert opts.generate_picture_images is True
+
+
+def test_pipeline_options_skip_picture_images_when_unsupported(monkeypatch):
+    _install_fake_docling(monkeypatch, with_do_layout=False, with_picture_images=False)
+    opts = worker.pipeline_options(Route.TEXT, False, "cpu")
+    assert not hasattr(opts, "generate_picture_images")
 
 
 # --- worker internals: intermediate metadata and image fallback -------------
