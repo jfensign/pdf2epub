@@ -1,0 +1,58 @@
+{
+  "profile": {
+    "pages": 480,
+    "density_median": 2886.5,
+    "raster_cov": 0.0,
+    "column_score": 0.08333333333333333,
+    "lang": "en",
+    "route": "text",
+    "metrics": {
+      "density_median": 2886.5,
+      "raster_cov": 0.0,
+      "column_score": 0.08333333333333333,
+      "low_yield": false
+    }
+  },
+  "attempts": [
+    {
+      "attempt": 1,
+      "route": "text",
+      "force_ocr": false,
+      "oversample": null,
+      "duration_s": 472.65372634504456,
+      "chars_per_page": 2950.516666666667,
+      "error": null,
+      "warnings": [
+        "to convert document batch...",
+        "INFO docling.document_converter: Initializing pipeline for StandardPdfPipeline with options hash d434e68d08269f3006709a1f412cf2e7",
+        "INFO docling.models.inference_engines.object_detection.transformers_engine: Initializing Transformers object-detection engine",
+        "INFO docling.models.inference_engines.common.hf_vision_base: Downloading object-detection model from HuggingFace: docling-project/docling-layout-heron@main",
+        "INFO docling.models.utils.hf_model_download: Fetching model docling-project/docling-layout-heron (revision: main)...",
+        "INFO httpx2: HTTP Request: GET https://huggingface.co/api/models/docling-project/docling-layout-heron/revision/main \"HTTP/1.1 200 OK\"",
+        "INFO docling.models.utils.hf_model_download: Model docling-project/docling-layout-heron already cached at /models/hf/hub/models--docling-project--docling-layout-heron/snapshots/8f39ad3c0b4c58e9c2d2c84a38465abf757272d8",
+        "INFO docling.utils.accelerator_utils: Accelerator device: 'cpu'",
+        "Loading weights:   0%|          | 0/770 [00:00<?, ?it/s]",
+        "Loading weights:  58%|\u2588\u2588\u2588\u2588\u2588\u258a    | 445/770 [00:00<00:00, 4444.71it/s]",
+        "Loading weights: 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 770/770 [00:00<00:00, 4005.70it/s]",
+        "INFO docling.models.inference_engines.object_detection.transformers_engine: Transformers engine ready (device=cpu, dtype=torch.float32)",
+        "INFO docling.models.factories.base_factory: Loading plugin 'docling_defaults'",
+        "INFO docling.models.factories: Registered table structure engines: ['docling_tableformer', 'docling_tableformer_v2', 'granite_vision_table']",
+        "INFO docling.pipeline.base_pipeline: Processing document Hanegraaff, Wouter J-Esotericism and the academy _ rejected knowledge in western culture-Cambridge University Press (2012).pdf",
+        "INFO docling.document_converter: Finished converting document Hanegraaff, Wouter J-Esotericism and the academy _ rejected knowledge in western culture-Cambridge University Press (2012).pdf in 450.49 sec.",
+        "WARNING __main__: exported HTML has no data-page attributes: heading staging will no-op"
+      ]
+    }
+  ],
+  "gate": {
+    "status": "ok",
+    "ok": true,
+    "errors": 0,
+    "warnings": 0,
+    "output": "Validating using EPUB version 3.3 rules.\nNo errors or warnings detected.\nMessages: 0 fatals / 0 errors / 0 warnings / 0 infos\n\nEPUBCheck completed\n",
+    "reason": null
+  },
+  "published": "/library/Hanegraaff-Wouter-J-Esotericism-and-the-academy-_-rejected-knowledge-in-western--44df361d.epub",
+  "quarantine": null,
+  "error": null,
+  "total_s": 473.92599361692555
+}

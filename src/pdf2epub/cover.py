@@ -1,14 +1,10 @@
-"""Cover extraction from the PDF itself.
+"""Extract the page-1 picture with pypdfium2 (no PDF object model needed).
 
-pandoc's ``--epub-cover-image`` needs a real picture. Docling only exports
-images it classifies as content figures, so scanned books -- where page 1
-*is* the cover photograph -- produced covers picked from whichever figure
-sorted first (often a publisher logo). This module reads the embedded image
-off page 1 and hands the packager the actual front cover.
-
-Every failure mode (missing file, corrupt PDF, no image, too-small image)
-returns ``None``: the caller falls back to the figure-based heuristic, and a
-cover is never worth failing a book over.
+pypdfium2 is the PDF backend already in the image, so this costs one page
+inspection plus one render -- no full-document image parsing, and no PyMuPDF,
+which the runtime image does not ship. Returns ``out_dir/page1-cover.jpg`` or
+``None``; failures are logged and swallowed: a cover is never worth failing a
+book over.
 """
 
 from __future__ import annotations
@@ -18,69 +14,80 @@ from pathlib import Path
 
 log = logging.getLogger("pdf2epub")
 
-#: Covers below this size (both dimensions) are logos or ornaments, not covers.
-MIN_COVER_PX = 200
+#: Cover pictures whose on-page box is smaller than this (points; 1 pt = 1/72
+#: in) on either side are logos or ornaments, not covers. 150 pt = 2.08 in,
+#: above the largest decorative drop-cap (1.67 in) and below the smallest
+#: genuine cover panel.
+MIN_COVER_PT = 150.0
+
+#: The embedded raster must cover at least this fraction of the rendered
+#: page's long side. A publisher logo stored at 70 px stretched over a 1400 px
+#: page scores 0.05; real scans (Redfern 751 px, Hanegraaff 648 px on the
+#: same measure) score 0.46+.
+MIN_RASTER_RATIO = 0.35
+
+#: Standard deviation of page-1 luminance below which the page counts as an
+#: empty title page: a real cover photograph is textured, not blank paper.
+MIN_DETAIL_STDDEV = 25.0
+
+#: Long-side pixel budget for the rasterized page: enough for any e-reader
+#: cover, small enough that encoding stays cheap.
+COVER_MAX_PX = 1400
 
 
 def extract_page1_cover(pdf_path: Path, out_dir: Path) -> Path | None:
-    """Return ``out_dir/page1-cover.jpg`` for ``pdf_path``'s biggest page-1 image.
+    """Return ``out_dir/page1-cover.jpg`` for ``pdf_path``'s page-1 picture.
 
-    Returns ``None`` when page 1 carries no embedded image at least
-    :data:`MIN_COVER_PX` on both sides, or when the PDF cannot be read. Only
-    the first page is parsed, so cost is independent of book length.
+    Page 1 must embed a picture that (a) occupies at least
+    :data:`MIN_COVER_PT` on both page sides and (b) is a real raster, not a
+    tiny logo stretched to look large (:data:`MIN_RASTER_RATIO` against the
+    rendered page), and the rendered page must carry texture
+    (:data:`MIN_DETAIL_STDDEV` luminance stddev). The page is rasterized at up
+    to :data:`COVER_MAX_PX` px on the long side. ``None`` means no usable
+    page-1 picture, or the PDF cannot be read.
     """
-    from pypdf import PdfReader
+    import pypdfium2 as pdfium
+    from PIL import ImageStat
 
     try:
-        reader = PdfReader(pdf_path)
-        if not reader.pages:
+        doc = pdfium.PdfDocument(str(pdf_path))
+    except Exception:  # noqa: BLE001 - pdfium raises broadly on broken files
+        log.warning("cover: cannot open %s", pdf_path.name)
+        return None
+    try:
+        if len(doc) == 0:
             return None
-        images = reader.pages[0].images  # raw embedded image payloads
-    except Exception as exc:  # noqa: BLE001 - pypdf raises broadly on broken files
-        log.warning("cover: cannot read page 1 of %s (%s)", pdf_path.name, exc)
-        return None
-
-    best: bytes | None = None
-    best_area = 0
-    for img in images:
-        data = img.data
-        if best is None or len(data) > best_area:
-            candidate = _as_jpeg(data)
-            if candidate is None:
+        page = doc[0]
+        wide = 0.0
+        tall = 0.0
+        raster_px = 0
+        for obj in page.get_objects():
+            if not isinstance(obj, pdfium.PdfImage):
                 continue
-            best, best_area = candidate, len(data)
-    if best is None:
-        return None
-    try:
+            left, bottom, right, top = obj.get_bounds()
+            if (right - left) >= MIN_COVER_PT and (top - bottom) >= MIN_COVER_PT:
+                wide = right - left
+                tall = top - bottom
+                px_w, px_h = obj.get_px_size()
+                raster_px = max(px_w, px_h)
+                break
+        if not wide:
+            return None
+        width, height = page.get_size()  # points
+        if width <= 0 or height <= 0:
+            return None
+        scale = min(COVER_MAX_PX / max(width, height), 4.0)
+        image = page.render(scale=scale).to_pil()
+        if raster_px < MIN_RASTER_RATIO * max(image.width, image.height):
+            return None
+        if ImageStat.Stat(image.convert("L")).stddev[0] < MIN_DETAIL_STDDEV:
+            return None
         out_dir.mkdir(parents=True, exist_ok=True)
         out = out_dir / "page1-cover.jpg"
-        out.write_bytes(best)
-    except OSError as exc:
-        log.warning("cover: cannot write %s (%s)", out_dir, exc)
+        image.convert("RGB").save(out, "JPEG", quality=90)
+        return out
+    except Exception:  # noqa: BLE001 - never fail a book over a cover
+        log.warning("cover: page-1 extraction failed for %s", pdf_path.name)
         return None
-    return out
-
-
-def _as_jpeg(data: bytes) -> bytes | None:
-    """Validate, size-gate, and re-encode a raster as JPEG; ``None`` if unusable."""
-    import io
-
-    from PIL import Image
-
-    try:
-        with Image.open(io.BytesIO(data)) as im:
-            width, height = im.size
-            if width < MIN_COVER_PX or height < MIN_COVER_PX:
-                return None
-            if im.mode not in ("RGB", "L"):
-                im = im.convert("RGB")
-            buf = io.BytesIO()
-            im.save(buf, "JPEG", quality=90)
-            return buf.getvalue()
-    except (
-        Image.DecompressionBombError,
-        Image.UnidentifiedImageError,
-        OSError,
-        ValueError,
-    ):
-        return None
+    finally:
+        doc.close()
