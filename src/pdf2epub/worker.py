@@ -158,6 +158,18 @@ def _convert(
     return converter.convert(str(pdf), **kwargs)
 
 
+# XML 1.0 forbids every C0 control codepoint except \t \n \r, plus \x7f:
+# pandoc copies them into its XHTML output verbatim, and epubcheck then
+# fails the whole build with FATAL(RSC-016) (Bull book: 2,013 \x00-\x1f
+# chars from docling's text layer, FATAL at ch001.xhtml(37,4)).
+_CONTROL_CHARS_RE = re.compile("[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f]")
+
+
+def scrub_control_chars(html_text: str) -> str:
+    """Remove codepoints an XML parser must reject; keep whitespace controls."""
+    return _CONTROL_CHARS_RE.sub("", html_text)
+
+
 def export_document(document, images_dir: Path) -> str:
     """Serialize the document to HTML with pictures written into ``images_dir``."""
     from docling_core.types.doc.base import (  # pyright: ignore[reportMissingImports]
@@ -208,7 +220,7 @@ def run_extraction(
         result = _convert(DocumentConverter, InputFormat, PdfFormatOption, opts, pdf, page_range)
     document = _checked_document(result, pdf)
 
-    html_text = export_document(document, images_dir)
+    html_text = scrub_control_chars(export_document(document, images_dir))
     html_path = out_dir / HTML_NAME
     html_path.write_text(html_text, encoding="utf-8")
     if "data-page" not in html_text:

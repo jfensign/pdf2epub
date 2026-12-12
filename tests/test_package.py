@@ -605,6 +605,30 @@ def test_explicit_heading_id_survives_packaging(tmp_path):
 
 
 @requires_pandoc
+def test_control_chars_never_reach_the_xhtml(tmp_path):
+    """Regression: docling's text layer carried \x03 into the chapters.
+
+    epubcheck: FATAL(RSC-016) An invalid XML character (Unicode: 0x3) at
+    ch001.xhtml(37,4) — one control codepoint failed all 548 pages of the
+    Bull book, so build_epub scrubs them before invoking pandoc.
+    """
+    ch = tmp_path / "ch"
+    ch.mkdir()
+    _write_chapter(ch / "chapter-00.html", "Clean", "Nothing odd here.")
+    (ch / "chapter-01.html").write_text(
+        '<html><body><h2>Dirty</h2><p>ETX\x03here NUL\x00and ESC\x1b.</p></body></html>',
+        encoding="utf-8",
+    )
+    out = tmp_path / "book.epub"
+    build_epub(sorted(ch.glob("chapter-*.html")), ch, BookMeta("Dirty", None, "en"), CSS, out)
+    illegal = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+    with zipfile.ZipFile(out) as book:
+        for name in book.namelist():
+            if name.endswith((".xhtml", ".html", ".ncx", ".opf")):
+                assert not illegal.search(book.read(name).decode("utf-8", "replace")), name
+
+
+@requires_pandoc
 def test_repeated_heading_text_stays_unique(tmp_path):
     """Pandoc's own -1 uniquifier keeps the nav links working."""
     ch = tmp_path / "ch"
