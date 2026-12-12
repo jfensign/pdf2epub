@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from datetime import UTC, datetime
 from pathlib import Path
 
 from pdf2epub.models import Job, JobState
@@ -143,20 +144,75 @@ class Queue:
             return state
 
     def recover_interrupted(self) -> list[Job]:
-        """Reset every running job to pending (crash recovery) and return them."""
+        """Reset every running job to pending (crash recovery) and return them.
+
+        The watch service leaves finished sources in ``inbox/``, so a job
+        killed while running (host reboot) would otherwise reconvert a book
+        that already sits published in ``library/``. A running row whose
+        output is already published is completed instead of requeued, and
+        the publication must be at least as new as the job row itself (a
+        republished, newer file means the running job is converting fresh
+        bytes and keeps its slot).
+        """
         with self._lock:
             cur = self._conn.execute(
-                "SELECT id, src, state, attempts, error FROM jobs WHERE state = ?",
+                "SELECT id, src, state, attempts, error, created_at"
+                " FROM jobs WHERE state = ? ORDER BY id",
                 (JobState.RUNNING.value,),
             )
-            jobs = [self._row_to_job(row) for row in cur.fetchall()]
+            jobs = []
+            for row in cur.fetchall():
+                job_created = self._epoch(row[5])
+                published = self._published_at(Path(row[1]))
+                if published is not None and job_created is not None and (
+                    published >= job_created
+                ):
+                    self._conn.execute(
+                        "UPDATE jobs SET state = ? WHERE id = ?",
+                        (JobState.DONE.value, row[0]),
+                    )
+                    continue
+                jobs.append(self._row_to_job(row))
             if jobs:
-                self._conn.execute(
-                    "UPDATE jobs SET state = ? WHERE state = ?",
-                    (JobState.PENDING.value, JobState.RUNNING.value),
+                self._conn.executemany(
+                    "UPDATE jobs SET state = ? WHERE id = ?",
+                    [(JobState.PENDING.value, job.id) for job in jobs],
                 )
-                self._conn.commit()
+            self._conn.commit()
             return jobs
+
+    @staticmethod
+    def _published_at(src: Path) -> int | None:
+        """mtime of the published epub for ``src``, or None if unpublished.
+
+        Import-local to avoid a package cycle. The publish identity is
+        ``pipeline.publish_name(src)`` in ``src.parent.parent /library`` (the
+        configured ``cfg.library`` in practice; derived here to keep the queue
+        free of Config plumbing).
+        """
+        try:
+            from pdf2epub.pipeline import publish_name
+        except ImportError:  # pragma: no cover - pipeline always ships
+            return None
+        candidate = src.parent.parent / "library" / publish_name(src)
+        try:
+            return int(candidate.stat().st_mtime)
+        except OSError:
+            return None
+
+    @staticmethod
+    def _epoch(sqlite_text: str | None) -> int | None:
+        """Whole-second UTC epoch of a SQLite ``datetime('now')`` text value."""
+        if not sqlite_text:
+            return None
+        try:
+            return int(
+                datetime.strptime(sqlite_text, "%Y-%m-%d %H:%M:%S").replace(
+                    tzinfo=UTC
+                ).timestamp()
+            )
+        except ValueError:
+            return None
 
     def pending_count(self) -> int:
         """Number of jobs currently waiting to be claimed."""

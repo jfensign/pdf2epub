@@ -39,7 +39,8 @@ def test_process_one_lifecycle(tmp_cfg, monkeypatch):
 
 def test_startup_recovery(tmp_cfg):
     q = Queue(tmp_cfg.db)
-    q.enqueue(tmp_cfg.inbox / "c.pdf")
+    (tmp_cfg.inbox / "c.pdf").write_bytes(b"whole file")  # the service only
+    q.enqueue(tmp_cfg.inbox / "c.pdf")                    # ever sees real files
     q.claim_next()
     q2 = Queue(tmp_cfg.db)
     svc = Service(tmp_cfg, q2, convert=lambda s, c: ConvertResult(True, None, [], None))
