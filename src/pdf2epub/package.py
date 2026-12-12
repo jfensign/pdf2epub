@@ -93,6 +93,7 @@ def build_epub(
     meta: BookMeta,
     css_path: Path,
     out_epub: Path,
+    cover_image: Path | None = None,
 ) -> None:
     """Write ``out_epub`` from ``chapter_files`` with pandoc.
 
@@ -104,6 +105,8 @@ def build_epub(
         meta: Bibliographic metadata for the OPF.
         css_path: Reader stylesheet, copied next to the chapters.
         out_epub: Destination book; its parent directory is created.
+        cover_image: Explicit cover (e.g. the PDF's page-1 picture); wins over
+            the figure-based fallback when the file exists.
 
     Raises:
         PackageError: ``chapter_files`` was empty, the stylesheet is missing,
@@ -143,9 +146,15 @@ def build_epub(
     ]
     if meta.author:
         command += ["--metadata", f"author={meta.author}"]
-    cover = _cover_image(cwd, _referenced_images(chapter_files))
-    if cover is not None:
-        command += ["--epub-cover-image", str(cover)]
+    if cover_image is not None and cover_image.is_file():
+        staged = cwd / cover_image.name
+        if not staged.exists():
+            shutil.copy2(cover_image, staged)
+        command += ["--epub-cover-image", str(staged)]
+    else:
+        cover = _cover_image(cwd, _referenced_images(chapter_files))
+        if cover is not None:
+            command += ["--epub-cover-image", str(cover)]
     try:
         result = subprocess.run(command, cwd=cwd, check=False, capture_output=True, text=True)
     except FileNotFoundError as exc:  # pandoc is a host dependency, not a wheel

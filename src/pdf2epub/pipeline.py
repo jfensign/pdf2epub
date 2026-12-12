@@ -27,6 +27,7 @@ from pdf2epub.classify import (
     profile_pdf,
 )
 from pdf2epub.config import Config
+from pdf2epub.cover import extract_page1_cover
 from pdf2epub.extract import Intermediate, run_worker
 from pdf2epub.images import apply_manifest, externalize_data_uris, optimize_images
 from pdf2epub.mathml import convert_math
@@ -240,7 +241,11 @@ def _postprocess(
     )
     epub = out_dir / "book.epub"
     meta = book_meta(meta_src, profile, cfg)
-    build_epub(chapters, images_out, meta, cfg.css, epub)
+    # A scan's page 1 *is* the cover photograph; docling drops it as page
+    # background, so read it back from the PDF or the packager would pick a
+    # publisher logo by name order.
+    cover = extract_page1_cover(meta_src, images_out)
+    build_epub(chapters, images_out, meta, cfg.css, epub, cover_image=cover)
     markdown: Path | None = None
     if cfg.emit_markdown:
         # A sidecar is a convenience view of the book: a missing or failing
