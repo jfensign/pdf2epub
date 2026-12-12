@@ -58,16 +58,14 @@ def extract_page1_cover(pdf_path: Path, out_dir: Path) -> Path | None:
         if len(doc) == 0:
             return None
         page = doc[0]
-        wide = 0.0
-        tall = 0.0
+        wide = False
         raster_px = 0
         for obj in page.get_objects():
             if not isinstance(obj, pdfium.PdfImage):
                 continue
             left, bottom, right, top = obj.get_bounds()
             if (right - left) >= MIN_COVER_PT and (top - bottom) >= MIN_COVER_PT:
-                wide = right - left
-                tall = top - bottom
+                wide = True
                 px_w, px_h = obj.get_px_size()
                 raster_px = max(px_w, px_h)
                 break
