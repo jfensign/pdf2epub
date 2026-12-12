@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import tempfile
 import unicodedata
+import urllib.parse
 import warnings
 import zipfile
 from dataclasses import dataclass
@@ -127,6 +128,10 @@ def build_epub(
         "html",
         "-t",
         "epub3",
+        # pandoc resolves relative media against $PWD, not --input-file's dir,
+        # so staged images under an 'images/' prefix are only found if the
+        # chapter dir is on the resource path (E2E: RSC-007 dangling refs).
+        f"--resource-path={cwd}{os.pathsep}{cwd / '.'}",
         "--toc",
         f"--toc-depth={TOC_DEPTH}",
         "--css",
@@ -138,7 +143,7 @@ def build_epub(
     ]
     if meta.author:
         command += ["--metadata", f"author={meta.author}"]
-    cover = _cover_image(cwd)
+    cover = _cover_image(cwd, _referenced_images(chapter_files))
     if cover is not None:
         command += ["--epub-cover-image", str(cover)]
     try:
@@ -536,13 +541,21 @@ def _text(value: object) -> str:
 
 
 def _stage_images(images_dir: Path, cwd: Path) -> None:
-    """Copy images from ``images_dir`` into ``cwd`` so relative ``src`` resolves."""
+    """Copy images from ``images_dir`` into ``cwd`` so relative ``src`` resolves.
+
+    Chapters reference images either bare (Task 7's ``apply_manifest``) or with
+    the extraction's ``images/`` prefix, so each optimized image is staged both
+    at the chapter-dir root and under ``images/``.
+    """
     if not images_dir.is_dir():
         return
     for source in sorted(images_dir.iterdir()):
-        target = cwd / source.name
-        if source.suffix.lower() in IMAGE_SUFFIXES and source.is_file() and not target.exists():
-            shutil.copy2(source, target)
+        if not (source.suffix.lower() in IMAGE_SUFFIXES and source.is_file()):
+            continue
+        for target in (cwd / source.name, cwd / "images" / source.name):
+            if not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
 
 
 def _stage_css(css_path: Path, cwd: Path) -> None:
@@ -555,9 +568,41 @@ def _stage_css(css_path: Path, cwd: Path) -> None:
     shutil.copyfile(css_path, target)
 
 
-def _cover_image(cwd: Path) -> Path | None:
-    """Return the first image available to pandoc, or ``None`` if there is none."""
+def _referenced_images(chapter_files: list[Path]) -> frozenset[str]:
+    """Basenames of every image the chapters actually reference via ``src``.
+
+    Only raster extensions in :data:`IMAGE_SUFFIXES` count, so an ``href`` to
+    some other file never qualifies. The scan is textual (the same regex shape
+    the relocate pass uses) and matches on basename: the packager rewrites
+    references at the basename level everywhere else.
+    """
+    referenced: set[str] = set()
+    for path in chapter_files:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:  # a chapter we cannot read simply contributes no references
+            continue
+        for match in re.finditer(r"""\bsrc\s*=\s*("[^"]*"|'[^']*')""", text, re.IGNORECASE):
+            value = match.group(1).strip("\"'").partition("#")[0].partition("?")[0]
+            if value.lower().endswith(tuple(IMAGE_SUFFIXES)):
+                referenced.add(posixpath.basename(urllib.parse.unquote(value)))
+    return frozenset(referenced)
+
+
+def _cover_image(cwd: Path, referenced: frozenset[str] = frozenset()) -> Path | None:
+    """Return pandoc's cover candidate, or ``None`` if there is none.
+
+    The first referenced image by name wins. Unreferenced staged images (e.g.
+    figure crops pandoc dropped) are considered only as a fallback: a cover
+    pandoc embeds but no spine document references fails epubcheck RSC-007
+    ("referenced resource ... could not be found"), which once quarantined an
+    otherwise valid book. ``referenced`` defaults to empty so callers that
+    have no chapters to scan keep the old fallback behaviour.
+    """
     images = sorted(
         path for path in cwd.iterdir() if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES
     )
+    for path in images:
+        if path.name in referenced:
+            return path
     return images[0] if images else None

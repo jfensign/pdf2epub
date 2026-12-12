@@ -62,8 +62,22 @@ def pipeline_options(
     # the LAYOUT intent survives an API change instead of raising TypeError.
     if hasattr(opts, "do_layout"):
         opts.do_layout = route is Route.LAYOUT  # pyright: ignore[reportAttributeAccessIssue]
+    _preserve_pictures(opts)
     _apply_device(opts, device)
     return opts
+
+
+def _preserve_pictures(opts) -> None:
+    """Ask docling to keep picture bitmaps; its defaults silently drop them.
+
+    Docling 2.x ships ``generate_picture_images=False``, so exported pictures
+    carry no bitmap, the HTML export emits no ``<img>`` tag, and a book with
+    hundreds of embedded images packages as a text-only EPUB. Setting the flag
+    (guarded for older docling without the field) makes ``export_to_html`` in
+    referenced mode write the pictures and emit the tags the packager needs.
+    """
+    if hasattr(opts, "generate_picture_images"):
+        opts.generate_picture_images = True  # pyright: ignore[reportAttributeAccessIssue]
 
 
 def _apply_device(opts, device: str) -> None:

@@ -13,6 +13,7 @@ Two kinds of test live here:
 
 from __future__ import annotations
 
+import os
 import posixpath
 import re
 import shutil
@@ -132,6 +133,35 @@ def test_build_epub_embeds_images_and_cover(tmp_path, png_factory):
     opf = _opf(z)
     assert "<dc:creator" in opf and "Ann" in opf
     assert 'properties="cover-image"' in opf  # manifest entry pandoc ≥ 3.1 uses for the cover
+
+
+@requires_pandoc
+def test_prefixed_image_refs_embed_and_relocate(tmp_path, png_factory):
+    """Extraction-style ``src="images/x.png""`` refs embed and relocate (E2E RSC-007).
+
+    The splitter keeps docling's ``images/`` prefix, so pandoc must find the
+    staged image through the resource path and the media layout pass must
+    rewrite the prefixed reference into the shipped ``media/`` entry.
+    """
+    ch = tmp_path / "ch"
+    ch.mkdir()
+    images = tmp_path / "img"
+    png_factory(images / "plate-01.png", 60, 80)
+    _write_chapter(ch / "chapter-00.html", "Plate", "Body.", img="images/plate-01.png")
+    out = tmp_path / "book.epub"
+    build_epub([ch / "chapter-00.html"], images, BookMeta("Plate", None, "en"), CSS, out)
+
+    z = zipfile.ZipFile(out)
+    names = z.namelist()
+    media = [n for n in names if n.lower().endswith(('.jpg', '.jpeg', '.png'))]
+    assert media, names
+    spine_text = "".join(
+        z.read(n).decode("utf-8", "replace")
+        for n in names
+        if n.endswith((".xhtml", ".html")) and "nav" not in n
+    )
+    assert "images/plate-01.png" not in spine_text  # prefixed ref rewritten, not left dangling
+    assert any("plate-01" in n or "media/" in n for n in media)
 
 
 @requires_pandoc
@@ -324,6 +354,7 @@ def test_command_construction(tmp_path, monkeypatch, png_factory):
         "-o", str(out),
         "-f", "html",
         "-t", "epub3",
+        f"--resource-path={ch}{os.pathsep}{ch / '.'}",
         "--toc",
         "--toc-depth=2",
         "--css", "reader.css",
@@ -373,6 +404,47 @@ def test_cover_is_first_sorted_supported_image(tmp_path, monkeypatch, png_factor
     c = seen["cmd"]
     assert c[c.index("--epub-cover-image") + 1] == str(ch / "beta.png")
     assert (ch / "notes.txt").exists() is False  # non-images are never staged
+
+
+def test_cover_prefers_referenced_image_over_unreferenced(tmp_path, monkeypatch, png_factory):
+    """An unreferenced crop must never shadow the first referenced image.
+
+    Regression for the RSC-007 quarantine: the alphabetically-first staged
+    image (``alpha.png``) is referenced by no chapter, so pandoc embedding it
+    as the cover produced a dangling manifest reference. The cover must be the
+    first *referenced* image (``beta.png``), even though ``alpha.png`` sorts
+    earlier and is staged next to the chapters.
+    """
+    ch = tmp_path / "ch"
+    images = tmp_path / "images"
+    png_factory(images / "alpha.png", 60, 80)  # never referenced by any chapter
+    png_factory(images / "beta.png", 60, 80)  # referenced -> canonical cover
+    _write_chapter(ch / "chapter-00.html", "A", "Body.", img="images/beta.png")
+    seen: dict = {}
+    monkeypatch.setattr(subprocess, "run", _fake_run_factory(seen))
+
+    build_epub([ch / "chapter-00.html"], images, BookMeta("T", None, "en"), CSS,
+               tmp_path / "book.epub")
+
+    c = seen["cmd"]
+    assert c[c.index("--epub-cover-image") + 1] == str(ch / "beta.png")
+
+
+def test_cover_falls_back_to_first_image_when_none_referenced(tmp_path, monkeypatch, png_factory):
+    """Heading-less, image-less chapters keep the old first-image cover behaviour."""
+    ch = tmp_path / "ch"
+    images = tmp_path / "images"
+    png_factory(images / "zeta.png", 60, 80)
+    png_factory(images / "beta.png", 60, 80)
+    _write_chapter(ch / "chapter-00.html", "A", "Body.")
+    seen: dict = {}
+    monkeypatch.setattr(subprocess, "run", _fake_run_factory(seen))
+
+    build_epub([ch / "chapter-00.html"], images, BookMeta("T", None, "en"), CSS,
+               tmp_path / "book.epub")
+
+    c = seen["cmd"]
+    assert c[c.index("--epub-cover-image") + 1] == str(ch / "beta.png")
 
 
 def test_relative_output_becomes_absolute(tmp_path, monkeypatch):
