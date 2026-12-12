@@ -58,8 +58,84 @@ def test_fail_unknown_job_raises_keyerror(tmp_path):
 
 def test_recover_interrupted(tmp_path):
     q = Queue(tmp_path / "jobs.sqlite3")
-    q.enqueue(Path("/x/c.pdf"))
+    src = tmp_path / "a.pdf"
+    src.write_bytes(b"whole file")
+    q.enqueue(src)
     q.claim_next()
     q2 = Queue(tmp_path / "jobs.sqlite3")
-    assert [j.src for j in q2.recover_interrupted()] == [Path("/x/c.pdf")]
+    assert [j.src for j in q2.recover_interrupted()] == [src]
     assert q2.recover_interrupted() == []
+
+
+def _published(q_db_dir, src, *, mtime_offset=0):
+    """Create the library epub ``publish_name`` would have written for ``src``."""
+    import os
+    import time
+
+    from pdf2epub.pipeline import publish_name
+
+    library = src.parent.parent / "library"
+    library.mkdir(parents=True, exist_ok=True)
+    epub = library / publish_name(src)
+    epub.write_bytes(b"PK fake epub")
+    stamp = time.time() + mtime_offset
+    os.utime(epub, (stamp, stamp))
+    return epub
+
+
+def test_recover_interrupted_skips_already_published_source(tmp_path):
+    """Crash recovery must not reconvert a book already sitting in library/.
+
+    The service leaves finished sources in inbox/, so a job killed while
+    'running' (host reboot) would, on restart, re-run the whole conversion
+    for a book whose epub is already published. When the published file is
+    at least as new as the job row, the row is completed, not requeued.
+    """
+    q = Queue(tmp_path / "jobs.sqlite3")
+    src = tmp_path / "inbox" / "book.pdf"
+    src.parent.mkdir()
+    src.write_bytes(b"whole file")
+    q.enqueue(src)
+    running = q.claim_next()
+    assert running is not None
+    _published(tmp_path, src)  # published after the row was created
+    q2 = Queue(tmp_path / "jobs.sqlite3")
+    assert q2.recover_interrupted() == []
+    assert q2._get(running.id).state is JobState.DONE
+
+
+def test_recover_interrupted_requeues_when_publication_is_stale(tmp_path):
+    """A publication older than the job row means fresh bytes: requeue.
+
+    A re-dropped (replaced) source file starts a genuine new conversion; its
+    epub is still the one from the earlier run, so the running row keeps its
+    recovery slot instead of being marked done.
+    """
+    q = Queue(tmp_path / "jobs.sqlite3")
+    src = tmp_path / "inbox" / "book.pdf"
+    src.parent.mkdir()
+    src.write_bytes(b"whole file")
+    job = q.enqueue(src)
+    assert job is not None
+    _published(tmp_path, src, mtime_offset=-7200)  # published 2h ago...
+    q._conn.execute(
+        "UPDATE jobs SET created_at = datetime('now', '+1 hour')"
+    )  # ...but the row is stamped later than it
+    q.claim_next()
+    q2 = Queue(tmp_path / "jobs.sqlite3")
+    recovered = q2.recover_interrupted()
+    assert [j.id for j in recovered] == [job.id]
+    assert q2._get(job.id).state is JobState.PENDING
+
+
+def test_recover_interrupted_requeues_when_unpublished(tmp_path):
+    """No epub in library/ -> ordinary crash recovery, unchanged behaviour."""
+    q = Queue(tmp_path / "jobs.sqlite3")
+    src = tmp_path / "inbox" / "book.pdf"
+    src.parent.mkdir()
+    src.write_bytes(b"whole file")
+    job = q.enqueue(src)
+    assert job is not None
+    q.claim_next()
+    q2 = Queue(tmp_path / "jobs.sqlite3")
+    assert [j.id for j in q2.recover_interrupted()] == [job.id]
